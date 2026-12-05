@@ -104,6 +104,14 @@ def make_session(user_header: str = "") -> requests.Session:
     return session
 
 
+def _retry_after(resp: requests.Response) -> float:
+    """Seconds from AO3's Retry-After header (sent with 429s), or 0."""
+    try:
+        return max(0.0, float(resp.headers.get("Retry-After", 0)))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
     """
     GET *url* and return a BeautifulSoup, or None on permanent failure.
@@ -133,6 +141,8 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
                 return BeautifulSoup(resp.text, "html.parser")
 
             if resp.status_code in _RETRY_STATUSES:
+                # Honour AO3's Retry-After (rack-attack) if longer than back-off
+                wait = max(wait, _retry_after(resp))
                 print(
                     f"  HTTP {resp.status_code} "
                     f"(attempt {attempt}/{MAX_RETRIES}) — "
