@@ -13,7 +13,7 @@ Inspired by and compatible with [radiolarian/AO3Scraper](https://github.com/radi
 | **Metadata only** | Never downloads fic body text — faster and lighter |
 | **Three explicit steps** | Build page list → collect IDs → collect metadata. Each step saves its output to a plain text file you can inspect before the next step runs |
 | **Resumable** | Every output file is written incrementally; interrupted runs pick up where they left off with `--resume` |
-| **Robust error handling** | Retries timeouts, HTTP 525 (Cloudflare SSL), 429 (rate-limit), and 5xx server errors with exponential back-off (15 s → 30 s → 60 s → 120 s → 240 s) |
+| **Robust error handling** | Retries timeouts, HTTP 525 (Cloudflare SSL) and 5xx server errors with exponential back-off (15 s → 30 s → 60 s → 120 s → 240 s); on HTTP 429 (rate-limit) it cools down for a full 5-minute window and slows itself down |
 | **AO3 ToS compliant** | Enforces a minimum 5-second delay between all requests |
 | **Notebook included** | `ao3_metadata_scraper.ipynb` is a fully documented Jupyter notebook version of the same pipeline |
 
@@ -238,13 +238,21 @@ Constructing the URL for each page number directly (`?page=n`) requires no HTML 
 | Error | Behaviour |
 |---|---|
 | Read timeout | Retry — 60 s timeout per request |
-| HTTP 429 | Retry — rate-limited by AO3 |
+| HTTP 429 | Cool down, then retry — rate-limited by AO3 (see below) |
 | HTTP 525 | Retry — Cloudflare SSL handshake error (transient) |
 | HTTP 500/502/503/504 | Retry — server errors |
 | HTTP 403 | Log and skip — deliberate block; immediate retry won't help |
 | HTTP 404 | Log and skip — work doesn't exist |
 
 Back-off schedule: 15 s → 30 s → 60 s → 120 s → 240 s, then give up after 5 attempts.
+
+**Rate limiting (HTTP 429).** AO3 counts requests per IP address in fixed 5-minute windows, so a short retry is usually refused again. On a 429 the scraper:
+
+- waits for AO3's `Retry-After` time if AO3 sends one, otherwise `THROTTLE_COOLDOWN` (300 s, one full window);
+- doubles the delay between all later requests, up to `MAX_REQUEST_DELAY` (30 s), and eases it back down after `DELAY_RECOVERY_AFTER` (50) successful requests in a row, never below `REQUEST_DELAY`;
+- does not count 429s against the 5 attempts, but gives up on a URL after `MAX_THROTTLE_WAITS` (10) cooldowns. Re-run with `--resume` to retry works that failed.
+
+If you see many 429s, your IP address is probably shared (Google Colab, a campus network or a VPN). Running from your own home connection usually fixes it.
 
 ---
 
