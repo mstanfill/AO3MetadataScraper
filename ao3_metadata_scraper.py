@@ -80,13 +80,6 @@ REQUEST_TIMEOUT: int = 60    # seconds per request — AO3 can be slow under loa
 # handshake error (also transient — a back-off usually clears it).
 _RETRY_STATUSES = {429, 500, 502, 503, 504, 525}
 
-# Throttling (HTTP 429). AO3 counts requests per IP in fixed 5-minute windows,
-# so a short retry usually lands in the same window and is refused again.
-THROTTLE_COOLDOWN:   float = 300.0  # wait after a 429 with no Retry-After header
-MAX_THROTTLE_WAITS:  int   = 10     # 429 cooldowns per URL before giving up
-MAX_REQUEST_DELAY:   float = 30.0   # ceiling for the adaptive delay
-DELAY_RECOVERY_AFTER: int  = 50     # successes before easing the delay back down
-
 AO3_BASE = "https://archiveofourown.org"
 
 METADATA_COLUMNS: list[str] = [
@@ -119,81 +112,43 @@ def _retry_after(resp: requests.Response) -> float:
         return 0.0
 
 
-# Adaptive delay: starts at REQUEST_DELAY, doubles after each 429 (up to
-# MAX_REQUEST_DELAY) and steps back down after DELAY_RECOVERY_AFTER successes
-# in a row. It never goes below REQUEST_DELAY.
-_delay_state = {"delay": REQUEST_DELAY, "ok_streak": 0}
-
-
-def _note_success() -> None:
-    st = _delay_state
-    st["ok_streak"] += 1
-    if st["delay"] > REQUEST_DELAY and st["ok_streak"] >= DELAY_RECOVERY_AFTER:
-        st["delay"] = max(REQUEST_DELAY, st["delay"] / 2)
-        st["ok_streak"] = 0
-        print(f"  Easing request delay back to {st['delay']:.0f}s", flush=True)
-
-
-def _note_throttle() -> None:
-    st = _delay_state
-    st["ok_streak"] = 0
-    new = min(MAX_REQUEST_DELAY, st["delay"] * 2)
-    if new > st["delay"]:
-        st["delay"] = new
-        print(f"  Slowing down: request delay is now {new:.0f}s", flush=True)
-
-
 def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
     """
     GET *url* and return a BeautifulSoup, or None on permanent failure.
 
-    Sleeps the current request delay first (REQUEST_DELAY, raised
-    automatically while AO3 is throttling).
+    Before the first attempt the function sleeps REQUEST_DELAY seconds
+    (AO3 ToS compliance).  Retries up to MAX_RETRIES times with exponential
+    back-off on any status in _RETRY_STATUSES or a network/timeout exception.
 
-    HTTP 429 (rate-limited): waits for AO3's Retry-After if given, otherwise
-    THROTTLE_COOLDOWN (300 s, one full rate-limit window), and raises the
-    request delay. 429s do not count against MAX_RETRIES; after
-    MAX_THROTTLE_WAITS cooldowns on one URL it gives up.
+    Back-off schedule (RETRY_DELAY = 15 s):
+        attempt 1 fail → wait 15 s
+        attempt 2 fail → wait 30 s
+        attempt 3 fail → wait 60 s
+        attempt 4 fail → wait 120 s
+        attempt 5 fail → give up, return None
 
-    Other transient errors (500/502/503/504/525, timeouts, network errors):
-    retried up to MAX_RETRIES times with exponential back-off
-    (RETRY_DELAY = 15 s: 15 → 30 → 60 → 120 s, then give up).
-
-    Non-retryable statuses (403, 404, ...) return None at once.
+    HTTP 525 (Cloudflare SSL handshake error) is treated as transient and
+    retried on the same schedule — it usually clears after one back-off.
     """
-    time.sleep(_delay_state["delay"])
+    time.sleep(REQUEST_DELAY)
 
     wait = RETRY_DELAY
-    attempt = 0
-    throttles = 0
-    while attempt < MAX_RETRIES:
+    for attempt in range(1, MAX_RETRIES + 1):
         try:
             resp = session.get(url, timeout=REQUEST_TIMEOUT)
 
             if resp.status_code == 200:
-                _note_success()
                 return BeautifulSoup(resp.text, "html.parser")
 
-            if resp.status_code == 429:
-                throttles += 1
-                if throttles > MAX_THROTTLE_WAITS:
-                    print(f"  Still rate-limited after {MAX_THROTTLE_WAITS} "
-                          f"cooldowns — giving up: {url}", flush=True)
-                    return None
-                _note_throttle()
-                cool = _retry_after(resp) or THROTTLE_COOLDOWN
-                print(f"  HTTP 429 rate-limited (cooldown {throttles}/"
-                      f"{MAX_THROTTLE_WAITS}) — waiting {cool:.0f}s …",
-                      flush=True)
-                time.sleep(cool)
-                continue
-
             if resp.status_code in _RETRY_STATUSES:
-                attempt += 1
+                # Honour AO3's Retry-After (rack-attack) if longer than back-off
                 wait = max(wait, _retry_after(resp))
-                print(f"  HTTP {resp.status_code} "
-                      f"(attempt {attempt}/{MAX_RETRIES}) — "
-                      f"waiting {wait:.0f}s …", flush=True)
+                print(
+                    f"  HTTP {resp.status_code} "
+                    f"(attempt {attempt}/{MAX_RETRIES}) — "
+                    f"waiting {wait:.0f}s …",
+                    flush=True,
+                )
                 time.sleep(wait)
                 wait *= 2          # exponential back-off
                 continue
@@ -203,17 +158,21 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
             return None
 
         except requests.exceptions.Timeout:
-            attempt += 1
-            print(f"  Timed out after {REQUEST_TIMEOUT}s "
-                  f"(attempt {attempt}/{MAX_RETRIES}) — "
-                  f"waiting {wait:.0f}s …", flush=True)
+            print(
+                f"  Timed out after {REQUEST_TIMEOUT}s "
+                f"(attempt {attempt}/{MAX_RETRIES}) — "
+                f"waiting {wait:.0f}s …",
+                flush=True,
+            )
             time.sleep(wait)
             wait *= 2
 
         except requests.RequestException as exc:
-            attempt += 1
-            print(f"  Network error (attempt {attempt}/{MAX_RETRIES}): {exc} — "
-                  f"waiting {wait:.0f}s …", flush=True)
+            print(
+                f"  Network error (attempt {attempt}/{MAX_RETRIES}): {exc} — "
+                f"waiting {wait:.0f}s …",
+                flush=True,
+            )
             time.sleep(wait)
             wait *= 2
 
