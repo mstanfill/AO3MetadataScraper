@@ -13,7 +13,7 @@ Inspired by and compatible with [radiolarian/AO3Scraper](https://github.com/radi
 | **Metadata only** | Never downloads fic body text — faster and lighter |
 | **Three explicit steps** | Build page list → collect IDs → collect metadata. Each step saves its output to a plain text file you can inspect before the next step runs |
 | **Resumable** | Every output file is written incrementally; interrupted runs pick up where they left off with `--resume` |
-| **Robust error handling** | Retries timeouts, HTTP 525 (Cloudflare SSL), 429 (rate-limit), and 5xx server errors with exponential back-off (15 s → 30 s → 60 s → 120 s → 240 s) |
+| **Fails fast, retry later** | Tries each URL up to 3 times (15 s → 30 s back-off) on timeouts, HTTP 429, 525 and 5xx, then logs the failure with a reason. `--retry` (or the notebook's retry cell) tries the failed pages and works again, as often as you like |
 | **AO3 ToS compliant** | Enforces a minimum 5-second delay between all requests |
 | **Notebook included** | `ao3_metadata_scraper.ipynb` is a fully documented Jupyter notebook version of the same pipeline |
 
@@ -154,6 +154,23 @@ python ao3_metadata_scraper.py \
 
 `--resume` reads the existing CSV, skips IDs already present, and appends only new rows.
 
+### Retry failures
+
+Requests that keep failing are given up after about 45 seconds and logged with a reason, so a run doesn't stall for hours when AO3 is busy or rate-limiting you. Afterwards, retry just the failures:
+
+```bash
+python ao3_metadata_scraper.py --retry \
+    --ids-out ao3_work_ids.txt \
+    --out ao3_metadata.csv
+```
+
+- Failed **works** are read from `errors_ao3_metadata.csv`; recovered rows are appended to the metadata CSV.
+- Failed **listing pages** are read from `errors_ao3_work_ids.csv`; new work IDs they turn up are added to the IDs file and scraped.
+- Only temporary failures (HTTP 429, 5xx, timeouts, network errors) are retried. Permanent ones (404, 403, Access Denied) stay in the logs but are skipped.
+- The logs are rewritten after each pass, so they always list what is still missing. Run `--retry` again whenever you like, for example later in the day.
+
+To make several passes in one go, add `--rounds N` and `--pause MINUTES`, e.g. `--rounds 3 --pause 10`. The command exits with status 1 while anything is still failing.
+
 ### All options
 
 ```
@@ -161,6 +178,7 @@ positional / source (mutually exclusive):
   URL                 AO3 search/tag/fandom URL — runs all 3 steps
   --step2 FILE        Run Step 2 only from an existing page-URLs file
   --step3 FILE        Run Step 3 only from an existing work-IDs file
+  --retry             Retry failed pages and works (uses --ids-out and --out)
 
 output:
   --out FILE          Metadata CSV (default: ao3_metadata.csv)
@@ -172,6 +190,8 @@ step control:
   --end-page N        Last listing page, inclusive (required with a URL)
   --step1-only        Build page list then stop
   --resume            Step 3: append to existing CSV, skip already-done IDs
+  --rounds N          --retry: passes over the failures (default: 1)
+  --pause MIN         --retry: minutes between passes (default: 0)
 
 other:
   --header AGENT      User-Agent suffix e.g. "MyProject/1.0; me@email.com"
@@ -182,7 +202,7 @@ other:
 
 ## Notebook
 
-`ao3_metadata_scraper.ipynb` is a Jupyter notebook version of the same pipeline. Open it in VS Code, JupyterLab, or Classic Jupyter. Edit the configuration cell (Step 2) to set your URL, start/end page, and output filenames, then run all cells in order.
+`ao3_metadata_scraper.ipynb` is a Jupyter notebook version of the same pipeline. Open it in VS Code, JupyterLab, or Classic Jupyter. Edit the configuration cell (Step 2) to set your URL, start/end page, and output filenames, then run all cells in order. Afterwards, run the **retry cell** (Step 7) as many times as you like to try failed pages and works again.
 
 > **Kernel restart required after updating:** If you have previously run an older version of the notebook in the same session, do **Kernel → Restart Kernel and Run All Cells**. Stale function definitions from a previous run persist in memory until the kernel is restarted.
 
@@ -206,6 +226,7 @@ Step 2 — Collect work IDs               (1 request per listing page)
 │   AO3 renders each work as <li id="work_NNNNNNN" class="work blurb group">.
 │   Extracts the numeric ID from that attribute.
 │   Deduplicates across pages, writes to ao3_work_ids.txt.
+│   Pages that fail are logged to errors_ao3_work_ids.csv.
 │
 Step 3 — Collect metadata               (1 request per work)
 │
@@ -215,6 +236,11 @@ Step 3 — Collect metadata               (1 request per work)
 │   Parses title, author, and summary from the page header.
 │   Streams one CSV row per work to disk immediately after each fetch.
 │   Works that fail are logged to errors_ao3_metadata.csv.
+│
+Retry (optional, repeatable)            (1 request per failure)
+│
+│   Re-fetches the temporary failures from both error logs,
+│   appends recovered rows and IDs, and rewrites the logs.
 ```
 
 ### Why explicit page numbers instead of following next-page links?
@@ -233,18 +259,19 @@ Constructing the URL for each page number directly (`?page=n`) requires no HTML 
 
 ### Error handling
 
-`fetch()` retries with exponential back-off on transient errors:
+`fetch()` retries briefly on temporary errors, then gives up and logs the failure with its reason. The retry step tries temporary failures again later.
 
-| Error | Behaviour |
-|---|---|
-| Read timeout | Retry — 60 s timeout per request |
-| HTTP 429 | Retry — rate-limited by AO3 |
-| HTTP 525 | Retry — Cloudflare SSL handshake error (transient) |
-| HTTP 500/502/503/504 | Retry — server errors |
-| HTTP 403 | Log and skip — deliberate block; immediate retry won't help |
-| HTTP 404 | Log and skip — work doesn't exist |
+| Error | In the run | With `--retry` |
+|---|---|---|
+| Read timeout | Retry — 60 s timeout per request | Retried |
+| HTTP 429 | Retry — rate-limited by AO3 | Retried |
+| HTTP 525 | Retry — Cloudflare SSL handshake error (transient) | Retried |
+| HTTP 500/502/503/504 | Retry — server errors | Retried |
+| HTTP 403 | Log and skip — deliberate block | Not retried |
+| HTTP 404 | Log and skip — work doesn't exist | Not retried |
+| Access Denied | Log and skip — locked or restricted work | Not retried |
 
-Back-off schedule: 15 s → 30 s → 60 s → 120 s → 240 s, then give up after 5 attempts.
+Back-off schedule: 15 s → 30 s, then give up after 3 attempts (about 45 s, or longer if AO3 sends a `Retry-After` header).
 
 ---
 
