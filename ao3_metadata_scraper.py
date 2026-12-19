@@ -44,6 +44,10 @@ Usage
     # Resume an interrupted Step 3
     python ao3_metadata_scraper.py --step3 ids.txt --out metadata.csv --resume
 
+    # Retry what failed (pages and works), up to 3 passes, 10 min apart
+    python ao3_metadata_scraper.py --retry --ids-out ids.txt --out metadata.csv \\
+        --rounds 3 --pause 10
+
 Note on rate limiting
 ---------------------
     AO3's ToS requires a minimum 5-second delay between requests.
@@ -71,7 +75,7 @@ from bs4 import BeautifulSoup
 # =============================================================================
 
 REQUEST_DELAY: float = 5.0   # seconds between every request — AO3 ToS minimum
-MAX_RETRIES:   int   = 5     # increased from 3 — AO3 can be slow/flaky
+MAX_RETRIES:   int   = 3     # attempts per URL; failures are retried later
 RETRY_DELAY:   float = 15.0  # base back-off in seconds (doubles each attempt)
 REQUEST_TIMEOUT: int = 60    # seconds per request — AO3 can be slow under load
 
@@ -79,13 +83,6 @@ REQUEST_TIMEOUT: int = 60    # seconds per request — AO3 can be slow under loa
 # 429 = rate-limited, 500/502/503/504 = server errors, 525 = Cloudflare SSL
 # handshake error (also transient — a back-off usually clears it).
 _RETRY_STATUSES = {429, 500, 502, 503, 504, 525}
-
-# Throttling (HTTP 429). AO3 counts requests per IP in fixed 5-minute windows,
-# so a short retry usually lands in the same window and is refused again.
-THROTTLE_COOLDOWN:   float = 300.0  # wait after a 429 with no Retry-After header
-MAX_THROTTLE_WAITS:  int   = 10     # 429 cooldowns per URL before giving up
-MAX_REQUEST_DELAY:   float = 30.0   # ceiling for the adaptive delay
-DELAY_RECOVERY_AFTER: int  = 50     # successes before easing the delay back down
 
 AO3_BASE = "https://archiveofourown.org"
 
@@ -119,106 +116,114 @@ def _retry_after(resp: requests.Response) -> float:
         return 0.0
 
 
-# Adaptive delay: starts at REQUEST_DELAY, doubles after each 429 (up to
-# MAX_REQUEST_DELAY) and steps back down after DELAY_RECOVERY_AFTER successes
-# in a row. It never goes below REQUEST_DELAY.
-_delay_state = {"delay": REQUEST_DELAY, "ok_streak": 0}
+# Reason for the most recent failure, written to the error logs so the
+# retry step can tell temporary failures (429, 5xx, timeouts) from permanent
+# ones (404, 403, Access Denied).
+_last_error = ""
 
 
-def _note_success() -> None:
-    st = _delay_state
-    st["ok_streak"] += 1
-    if st["delay"] > REQUEST_DELAY and st["ok_streak"] >= DELAY_RECOVERY_AFTER:
-        st["delay"] = max(REQUEST_DELAY, st["delay"] / 2)
-        st["ok_streak"] = 0
-        print(f"  Easing request delay back to {st['delay']:.0f}s", flush=True)
-
-
-def _note_throttle() -> None:
-    st = _delay_state
-    st["ok_streak"] = 0
-    new = min(MAX_REQUEST_DELAY, st["delay"] * 2)
-    if new > st["delay"]:
-        st["delay"] = new
-        print(f"  Slowing down: request delay is now {new:.0f}s", flush=True)
+def _fail(reason: str) -> None:
+    global _last_error
+    _last_error = reason
 
 
 def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
     """
-    GET *url* and return a BeautifulSoup, or None on permanent failure.
+    GET *url* and return a BeautifulSoup, or None on failure.
 
-    Sleeps the current request delay first (REQUEST_DELAY, raised
-    automatically while AO3 is throttling).
+    Sleeps REQUEST_DELAY seconds first (AO3 ToS compliance). Tries up to
+    MAX_RETRIES times, with exponential back-off on any status in
+    _RETRY_STATUSES or a network/timeout exception, honouring AO3's
+    Retry-After header when it is longer.
 
-    HTTP 429 (rate-limited): waits for AO3's Retry-After if given, otherwise
-    THROTTLE_COOLDOWN (300 s, one full rate-limit window), and raises the
-    request delay. 429s do not count against MAX_RETRIES; after
-    MAX_THROTTLE_WAITS cooldowns on one URL it gives up.
+    Back-off schedule (RETRY_DELAY = 15 s, MAX_RETRIES = 3):
+        attempt 1 fail → wait 15 s
+        attempt 2 fail → wait 30 s
+        attempt 3 fail → give up, return None (about 45 s in all)
 
-    Other transient errors (500/502/503/504/525, timeouts, network errors):
-    retried up to MAX_RETRIES times with exponential back-off
-    (RETRY_DELAY = 15 s: 15 → 30 → 60 → 120 s, then give up).
-
-    Non-retryable statuses (403, 404, ...) return None at once.
+    Failures are meant to be fast: they are logged with a reason, and the
+    retry step (``--retry`` / the notebook's retry cell) tries them again
+    later. The reason for the last failure is kept in ``_last_error``.
     """
-    time.sleep(_delay_state["delay"])
+    time.sleep(REQUEST_DELAY)
 
     wait = RETRY_DELAY
-    attempt = 0
-    throttles = 0
-    while attempt < MAX_RETRIES:
+    for attempt in range(1, MAX_RETRIES + 1):
+        last = attempt == MAX_RETRIES
         try:
             resp = session.get(url, timeout=REQUEST_TIMEOUT)
 
             if resp.status_code == 200:
-                _note_success()
                 return BeautifulSoup(resp.text, "html.parser")
 
-            if resp.status_code == 429:
-                throttles += 1
-                if throttles > MAX_THROTTLE_WAITS:
-                    print(f"  Still rate-limited after {MAX_THROTTLE_WAITS} "
-                          f"cooldowns — giving up: {url}", flush=True)
-                    return None
-                _note_throttle()
-                cool = _retry_after(resp) or THROTTLE_COOLDOWN
-                print(f"  HTTP 429 rate-limited (cooldown {throttles}/"
-                      f"{MAX_THROTTLE_WAITS}) — waiting {cool:.0f}s …",
-                      flush=True)
-                time.sleep(cool)
-                continue
+            if resp.status_code not in _RETRY_STATUSES:
+                # 404, 403, etc. — permanent, not worth retrying
+                _fail(f"HTTP {resp.status_code}")
+                print(f"  HTTP {resp.status_code}: {url}", flush=True)
+                return None
 
-            if resp.status_code in _RETRY_STATUSES:
-                attempt += 1
-                wait = max(wait, _retry_after(resp))
-                print(f"  HTTP {resp.status_code} "
-                      f"(attempt {attempt}/{MAX_RETRIES}) — "
-                      f"waiting {wait:.0f}s …", flush=True)
-                time.sleep(wait)
-                wait *= 2          # exponential back-off
-                continue
-
-            # Any other status (404, 403, etc.) — not worth retrying
-            print(f"  HTTP {resp.status_code}: {url}", flush=True)
-            return None
+            _fail(f"HTTP {resp.status_code}")
+            wait = max(wait, _retry_after(resp))
+            problem = f"HTTP {resp.status_code}"
 
         except requests.exceptions.Timeout:
-            attempt += 1
-            print(f"  Timed out after {REQUEST_TIMEOUT}s "
-                  f"(attempt {attempt}/{MAX_RETRIES}) — "
-                  f"waiting {wait:.0f}s …", flush=True)
-            time.sleep(wait)
-            wait *= 2
+            _fail("timeout")
+            problem = f"Timed out after {REQUEST_TIMEOUT}s"
 
         except requests.RequestException as exc:
-            attempt += 1
-            print(f"  Network error (attempt {attempt}/{MAX_RETRIES}): {exc} — "
-                  f"waiting {wait:.0f}s …", flush=True)
-            time.sleep(wait)
-            wait *= 2
+            _fail(f"network error: {type(exc).__name__}")
+            problem = f"Network error: {exc}"
 
-    print(f"  Gave up after {MAX_RETRIES} attempts: {url}", flush=True)
+        if last:
+            break
+        print(f"  {problem} (attempt {attempt}/{MAX_RETRIES}) — "
+              f"waiting {wait:.0f}s …", flush=True)
+        time.sleep(wait)
+        wait *= 2              # exponential back-off
+
+    print(f"  {problem} — gave up after {MAX_RETRIES} attempts: {url}",
+          flush=True)
     return None
+
+
+def _is_temporary(reason: str) -> bool:
+    """
+    True for failures worth retrying later (429, 5xx, timeouts, network
+    errors, and unknown reasons from older logs). False for permanent ones:
+    other 4xx statuses (404, 403, ...) and Access Denied.
+    """
+    r = reason.strip()
+    if r.startswith("HTTP 429"):
+        return True
+    return not (r.startswith("HTTP 4") or r == "Access Denied")
+
+
+def _read_errors(path: str) -> list[list[str]]:
+    """Rows (without header) of an error log, or [] if it doesn't exist."""
+    if not os.path.exists(path):
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = list(csv.reader(f))
+    return [r for r in rows[1:] if r and r[0].strip()]
+
+
+def _write_errors(path: str, header: list[str], rows: list[list[str]]) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def _pages_errors_path(ids_out: str) -> str:
+    """errors_<ids file stem>.csv, next to the IDs file."""
+    stem = os.path.splitext(os.path.basename(ids_out))[0]
+    return os.path.join(os.path.dirname(ids_out) or ".", f"errors_{stem}.csv")
+
+
+def _works_errors_path(out: str) -> str:
+    """errors_<output CSV name>, next to the output CSV."""
+    return os.path.join(os.path.dirname(out) or ".",
+                        "errors_" + os.path.basename(out))
 
 
 # =============================================================================
@@ -310,8 +315,8 @@ def step2_collect_ids(
     """
     Fetch every listing page URL and extract work IDs into *ids_out*.
 
-    Skips URLs already processed if *ids_out* exists with content (allows
-    basic resumption if the file is inspected between runs).
+    Pages that fail are logged with a reason to errors_<ids stem>.csv
+    for the retry step.
 
     Parameters
     ----------
@@ -325,6 +330,7 @@ def step2_collect_ids(
     """
     total     = len(page_urls)
     all_ids: list[str] = []
+    failed: list[list[str]] = []
 
     print(f"\n{'─'*60}", flush=True)
     print(f"Step 2: fetching {total} listing page(s) → {ids_out}", flush=True)
@@ -335,7 +341,8 @@ def step2_collect_ids(
         soup = fetch(url, session)
 
         if soup is None:
-            print(f"    fetch failed — skipping.", flush=True)
+            failed.append([url, _last_error])
+            print(f"    fetch failed — logged for retry.", flush=True)
             continue
 
         page_ids = _ids_from_soup(soup)
@@ -356,6 +363,12 @@ def step2_collect_ids(
 
     Path(ids_out).write_text("\n".join(unique) + "\n", encoding="utf-8")
     print(f"\n  ✓ {len(unique)} work IDs written → {ids_out}", flush=True)
+
+    err_path = _pages_errors_path(ids_out)
+    _write_errors(err_path, ["url", "reason"], failed)
+    if failed:
+        print(f"  {len(failed)} page(s) failed → {err_path} "
+              f"(use the retry step to try them again)", flush=True)
     return unique
 
 
@@ -396,6 +409,7 @@ def _scrape_one(work_id: str, session: requests.Session) -> dict | None:
     if soup is None:
         return None
     if soup.find("p", string=re.compile(r"Access Denied", re.I)):
+        _fail("Access Denied")
         print(f"  [work {work_id}] Access Denied", flush=True)
         return None
 
@@ -507,8 +521,7 @@ def step3_collect_metadata(
                                 extrasaction="ignore")
         writer.writeheader()
 
-    err_path = os.path.join(os.path.dirname(out) or ".",
-                            "errors_" + os.path.basename(out))
+    err_path = _works_errors_path(out)
     ferr      = open(err_path, "a" if resume else "w",
                      newline="", encoding="utf-8")
     err_w     = csv.writer(ferr)
@@ -534,9 +547,9 @@ def step3_collect_metadata(
                 written.append(row)
                 print(f"✓  {row['title'][:55]}", flush=True)
             else:
-                err_w.writerow([wid, "failed or access denied"])
+                err_w.writerow([wid, _last_error])
                 ferr.flush()
-                print("✗  (logged)", flush=True)
+                print(f"✗  ({_last_error}, logged)", flush=True)
     finally:
         fout.close()
         ferr.close()
@@ -547,6 +560,144 @@ def step3_collect_metadata(
         print(f"  Errors → {err_path}", flush=True)
 
     return written
+
+
+# =============================================================================
+# Retry — try failed listing pages and works again
+# =============================================================================
+
+def _retry_works_once(out: str, session: requests.Session) -> int:
+    """One pass over errors_<out>: retry temporary failures. Returns how many
+    still fail temporarily."""
+    err_path = _works_errors_path(out)
+    done: set[str] = set()
+    if os.path.exists(out):
+        with open(out, newline="", encoding="utf-8") as f:
+            done = {r.get("work_id", "").strip() for r in csv.DictReader(f)}
+
+    latest: dict[str, str] = {}            # work_id → latest reason
+    for row in _read_errors(err_path):
+        wid = row[0].strip()
+        if wid not in done:
+            latest[wid] = row[1] if len(row) > 1 else ""
+    todo = [w for w, r in latest.items() if _is_temporary(r)]
+    permanent = [[w, r] for w, r in latest.items() if not _is_temporary(r)]
+
+    if not todo:
+        print(f"  Works: nothing to retry in {err_path}"
+              f" ({len(permanent)} permanent failure(s) kept).", flush=True)
+        _write_errors(err_path, ["work_id", "reason"], permanent)
+        return 0
+
+    print(f"  Works: retrying {len(todo)} failed work(s) …", flush=True)
+    new_file = not os.path.exists(out) or os.path.getsize(out) == 0
+    still: list[list[str]] = []
+    recovered = 0
+    w = len(str(len(todo)))
+    with open(out, "a", newline="", encoding="utf-8") as fout:
+        writer = csv.DictWriter(fout, fieldnames=METADATA_COLUMNS,
+                                extrasaction="ignore")
+        if new_file:
+            writer.writeheader()
+        for i, wid in enumerate(todo, start=1):
+            print(f"  [{i:>{w}}/{len(todo)}] {wid} … ", end="", flush=True)
+            row = _scrape_one(wid, session)
+            if row:
+                writer.writerow(row)
+                fout.flush()
+                recovered += 1
+                print(f"✓  {row['title'][:55]}", flush=True)
+            else:
+                still.append([wid, _last_error])
+                print(f"✗  ({_last_error})", flush=True)
+
+    _write_errors(err_path, ["work_id", "reason"], permanent + still)
+    left = sum(_is_temporary(r) for _, r in still)
+    print(f"  Works: {recovered} recovered, {left} still failing, "
+          f"{len(permanent) + len(still) - left} permanent.", flush=True)
+    return left
+
+
+def _retry_pages_once(ids_out: str, session: requests.Session) -> tuple[list[str], int]:
+    """One pass over the failed listing pages from Step 2. Adds any new work
+    IDs to *ids_out*. Returns (new IDs, pages still failing temporarily)."""
+    err_path = _pages_errors_path(ids_out)
+    rows = _read_errors(err_path)
+    if not rows:
+        return [], 0
+    todo = [r[0] for r in rows if _is_temporary(r[1] if len(r) > 1 else "")]
+    permanent = [r for r in rows if not _is_temporary(r[1] if len(r) > 1 else "")]
+    if not todo:
+        return [], 0
+
+    print(f"  Pages: retrying {len(todo)} failed listing page(s) …", flush=True)
+    known: list[str] = []
+    if os.path.exists(ids_out):
+        known = [ln.strip() for ln in Path(ids_out).read_text().splitlines()
+                 if ln.strip().isdigit()]
+    seen = set(known)
+    new_ids: list[str] = []
+    still: list[list[str]] = []
+    for url in todo:
+        print(f"  {url}", flush=True)
+        soup = fetch(url, session)
+        if soup is None:
+            still.append([url, _last_error])
+            continue
+        for wid in _ids_from_soup(soup):
+            if wid not in seen:
+                seen.add(wid)
+                new_ids.append(wid)
+
+    if new_ids:
+        Path(ids_out).write_text("\n".join(known + new_ids) + "\n",
+                                 encoding="utf-8")
+    _write_errors(err_path, ["url", "reason"], permanent + still)
+    left = sum(_is_temporary(r) for _, r in still)
+    print(f"  Pages: {len(todo) - len(still)} recovered "
+          f"({len(new_ids)} new work IDs added to {ids_out}), "
+          f"{left} still failing.", flush=True)
+    return new_ids, left
+
+
+def retry_failed(
+    ids_out:  str,
+    out:      str,
+    session:  requests.Session,
+    rounds:   int   = 1,
+    pause_minutes: float = 0.0,
+) -> int:
+    """
+    Retry everything that failed temporarily (429, 5xx, timeouts), *rounds*
+    times, pausing *pause_minutes* between rounds. Permanent failures
+    (404, 403, Access Denied) are kept in the error logs but not retried.
+
+    Each round: retries failed works from errors_<out>, then failed listing
+    pages from errors_<ids stem>.csv, and scrapes any work IDs those pages
+    turn up. Stops early once nothing is left. Returns how many works and
+    pages still fail temporarily.
+    """
+    left = 0
+    for rnd in range(1, rounds + 1):
+        print(f"\n{'─'*60}\nRetry round {rnd}/{rounds}\n{'─'*60}", flush=True)
+        left = _retry_works_once(out, session)
+        new_ids, pages_left = _retry_pages_once(ids_out, session)
+        if new_ids:
+            step3_collect_metadata(new_ids, session, out, resume=True)
+            left = sum(_is_temporary(r[1] if len(r) > 1 else "")
+                       for r in _read_errors(_works_errors_path(out)))
+        left += pages_left
+        if left == 0:
+            print("\n✓ Nothing left to retry.", flush=True)
+            break
+        if rnd < rounds and pause_minutes > 0:
+            print(f"\n  {left} still failing — pausing {pause_minutes:g} min "
+                  f"before the next round …", flush=True)
+            time.sleep(pause_minutes * 60)
+    else:
+        print(f"\n  {left} still failing. Run the retry again later.",
+              flush=True)
+    return left
 
 
 # =============================================================================
@@ -567,6 +718,9 @@ def _args() -> argparse.Namespace:
                      help="Run Step 2 only from an existing page-URLs file")
     src.add_argument("--step3", metavar="IDS_FILE",
                      help="Run Step 3 only from an existing work-IDs file")
+    src.add_argument("--retry", action="store_true",
+                     help="Retry failed pages and works logged by earlier "
+                          "runs (uses --ids-out and --out)")
 
     p.add_argument("--start-page", type=int, default=1, metavar="N",
                    help="First listing page to include (default: 1)")
@@ -582,6 +736,10 @@ def _args() -> argparse.Namespace:
                    help="Run Step 1 only (build page list, stop)")
     p.add_argument("--resume", action="store_true",
                    help="Step 3: append to existing CSV, skip done IDs")
+    p.add_argument("--rounds", type=int, default=1, metavar="N",
+                   help="--retry: number of passes over the failures (default: 1)")
+    p.add_argument("--pause", type=float, default=0.0, metavar="MIN",
+                   help="--retry: minutes to wait between passes (default: 0)")
     p.add_argument("--header", default="", metavar="AGENT",
                    help='User-Agent suffix e.g. "MyProject/1.0; me@email.com"')
     return p.parse_args()
@@ -590,6 +748,12 @@ def _args() -> argparse.Namespace:
 def main() -> None:
     args    = _args()
     session = make_session(args.header)
+
+    # ── Retry failures ───────────────────────────────────────────────────────
+    if args.retry:
+        left = retry_failed(args.ids_out, args.out, session,
+                            rounds=max(1, args.rounds), pause_minutes=args.pause)
+        sys.exit(1 if left else 0)
 
     # ── Step 2 only ──────────────────────────────────────────────────────────
     if args.step2:
@@ -617,7 +781,8 @@ def main() -> None:
 
     # ── Full pipeline ─────────────────────────────────────────────────────────
     if not args.url:
-        sys.exit("Provide a URL or use --step2 / --step3. Run with --help.")
+        sys.exit("Provide a URL or use --step2 / --step3 / --retry. "
+                 "Run with --help.")
 
     if "archiveofourown.org" not in args.url:
         print("Warning: URL doesn't look like an AO3 URL.", file=sys.stderr)
