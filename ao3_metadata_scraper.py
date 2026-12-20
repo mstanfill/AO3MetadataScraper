@@ -16,9 +16,11 @@ Step 2 — Collect work IDs
     extracts every work ID, and writes them to a second text file.
     20 work IDs per listing page is normal.
 
-Step 3 — Collect metadata
-    Reads the work IDs file from Step 2, fetches each individual work page,
-    extracts all metadata fields, and streams rows into a CSV.
+Step 3 — Collect metadata (optional, --work-pages)
+    By default Step 2 already writes the metadata CSV from what each listing
+    page shows, so no work pages are visited. With --work-pages, Step 3
+    instead fetches each individual work page (one extra request per work),
+    which also gives the original published date.
     Body text is never downloaded.
 
 All three steps are resumable: each output file is written incrementally
@@ -35,6 +37,9 @@ Usage
     python ao3_metadata_scraper.py \\
         "https://archiveofourown.org/works?tag_id=Sherlock+%28TV%29" \\
         --start-page 10 --end-page 20
+
+    # Visit every work page too (slower; adds the published date)
+    python ao3_metadata_scraper.py <url> --end-page 62 --work-pages
 
     # Run steps individually
     python ao3_metadata_scraper.py <url> --start-page 1 --end-page 5 --step1-only
@@ -63,6 +68,7 @@ import os
 import re
 import sys
 import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
@@ -307,13 +313,143 @@ def _ids_from_soup(soup: BeautifulSoup) -> list[str]:
     return ids
 
 
+# -----------------------------------------------------------------------------
+# Metadata straight from listing pages ("blurbs")
+# -----------------------------------------------------------------------------
+# Each entry on a search/tag listing page already shows nearly everything a
+# work page does. Reading it there saves one request per work. The only field
+# a listing does not show is the original "published" date (left empty).
+
+_AGO_UNITS = {"minute": 1 / 1440, "hour": 1 / 24, "day": 1, "month": 30, "year": 365}
+
+
+def _btext(tag) -> str:
+    return tag.get_text(" ", strip=True) if tag else ""
+
+
+def _blurb_date(text: str, today: date | None = None) -> str:
+    """
+    Listing dates are "05 Dec 2026", or "3 days" / "about 5 hours" for works
+    updated in the last 30 days. Return YYYY-MM-DD (relative dates are
+    counted back from today, so they can be a day out).
+    """
+    text = text.strip()
+    try:
+        return datetime.strptime(text, "%d %b %Y").date().isoformat()
+    except ValueError:
+        pass
+    today = today or date.today()
+    if re.search(r"less than|half a minute", text):
+        return today.isoformat()
+    m = re.search(r"(\d+)?\s*(minute|hour|day|month|year)", text)
+    if not m:
+        return text
+    n = int(m.group(1) or 1)
+    return (today - timedelta(days=n * _AGO_UNITS[m.group(2)])).isoformat()
+
+
+def _blurb_row(li, today: date | None = None) -> dict | None:
+    """Metadata dict for one <li class="work blurb"> listing entry, or None."""
+    wid = re.sub(r"^work_", "", li.get("id", "")).split()[0]
+    header = li.find("div", class_="header")
+    h4 = header.find("h4", class_="heading") if header else None
+    if not wid.isdigit() or h4 is None:
+        return None
+
+    title_a = h4.find("a", href=re.compile(r"/works/\d+"))
+    if title_a is None:
+        return None               # unrevealed ("mystery") works show nothing
+    authors = [a.get_text(strip=True) for a in h4.find_all("a", rel="author")]
+    if authors:
+        author = ", ".join(authors)
+    else:
+        author = "Anonymous" if "Anonymous" in h4.get_text() else ""
+
+    def tag_list(scope, cls):
+        if scope is None:
+            return ""
+        return ", ".join(a.get_text(strip=True)
+                         for item in scope.find_all("li", class_=cls)
+                         for a in item.find_all("a", class_="tag"))
+
+    req = header.find("ul", class_="required-tags")
+
+    def symbol(cls):
+        s = req.find("span", class_=cls) if req else None
+        return s.get("title", "") if s else ""
+
+    wip = req.find("span", class_="iswip") if req else None
+    complete = bool(wip) and "complete-yes" in wip.get("class", [])
+    fandoms = header.find("h5", class_="fandoms")
+    tags = li.find("ul", class_="tags")
+    bq = li.find("blockquote", class_="summary")
+    series = li.find("ul", class_="series")
+    stats = li.find("dl", class_="stats")
+
+    def stat(cls, missing=""):
+        dd = stats.find("dd", class_=cls) if stats else None
+        return dd.get_text(strip=True) if dd else missing
+
+    return {
+        "work_id": wid,
+        "title": _btext(title_a),
+        "author": author,
+        "rating": symbol("rating"),
+        "warnings": tag_list(tags, "warnings"),
+        "category": symbol("category"),
+        "fandom": ", ".join(a.get_text(strip=True) for a in
+                            fandoms.find_all("a", class_="tag")) if fandoms else "",
+        "relationship": tag_list(tags, "relationships"),
+        "character": tag_list(tags, "characters"),
+        "additional_tags": tag_list(tags, "freeforms"),
+        "language": stat("language"),
+        "series": "; ".join(_btext(s) for s in series.find_all("li")) if series else "",
+        "published": "",                       # not shown on listing pages
+        "status": "Completed" if complete else "Updated",
+        "status_date": _blurb_date(_btext(header.find("p", class_="datetime")), today),
+        "words": stat("words"),
+        "chapters": stat("chapters"),
+        # comments/kudos/bookmarks are left out of a listing when they are 0
+        "comments": stat("comments", "0"),
+        "kudos": stat("kudos", "0"),
+        "bookmarks": stat("bookmarks", "0"),
+        "hits": stat("hits"),
+        "summary": bq.get_text(separator="\n", strip=True) if bq else "",
+    }
+
+
+def _rows_from_soup(soup: BeautifulSoup) -> list[dict]:
+    """Metadata rows for every work on one listing page."""
+    rows = []
+    for li in soup.find_all("li", id=re.compile(r"^work_\d+")):
+        row = _blurb_row(li)
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _append_rows(path: str, rows: list[dict]) -> None:
+    """Append metadata rows to a CSV, writing the header if it is new."""
+    new_file = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=METADATA_COLUMNS, extrasaction="ignore")
+        if new_file:
+            w.writeheader()
+        w.writerows(rows)
+
+
 def step2_collect_ids(
     page_urls: list[str],
     session:   requests.Session,
     ids_out:   str,
+    meta_out:  str | None = None,
 ) -> list[str]:
     """
     Fetch every listing page URL and extract work IDs into *ids_out*.
+
+    With *meta_out*, also writes each work's metadata, as shown on the
+    listing page, to that CSV (a fresh file each run). Step 3 is then not
+    needed; only the "published" date is missing.
 
     Pages that fail are logged with a reason to errors_<ids stem>.csv
     for the retry step.
@@ -323,6 +459,7 @@ def step2_collect_ids(
     page_urls : list of page URLs from Step 1
     session   : active requests.Session
     ids_out   : path to write the work-IDs file (one ID per line)
+    meta_out  : optional metadata CSV to fill from the listing pages
 
     Returns
     -------
@@ -331,9 +468,13 @@ def step2_collect_ids(
     total     = len(page_urls)
     all_ids: list[str] = []
     failed: list[list[str]] = []
+    in_csv: set[str] = set()
+    if meta_out and os.path.exists(meta_out):
+        os.remove(meta_out)                    # fresh metadata file each run
 
     print(f"\n{'─'*60}", flush=True)
-    print(f"Step 2: fetching {total} listing page(s) → {ids_out}", flush=True)
+    print(f"Step 2: fetching {total} listing page(s) → {ids_out}"
+          + (f" + {meta_out}" if meta_out else ""), flush=True)
     print(f"{'─'*60}\n", flush=True)
 
     for i, url in enumerate(page_urls, start=1):
@@ -347,6 +488,10 @@ def step2_collect_ids(
 
         page_ids = _ids_from_soup(soup)
         all_ids.extend(page_ids)
+        if meta_out:
+            rows = [r for r in _rows_from_soup(soup) if r["work_id"] not in in_csv]
+            in_csv.update(r["work_id"] for r in rows)
+            _append_rows(meta_out, rows)
         print(f"    {len(page_ids)} IDs found  (running total: {len(all_ids)})",
               flush=True)
 
@@ -363,6 +508,8 @@ def step2_collect_ids(
 
     Path(ids_out).write_text("\n".join(unique) + "\n", encoding="utf-8")
     print(f"\n  ✓ {len(unique)} work IDs written → {ids_out}", flush=True)
+    if meta_out:
+        print(f"  ✓ {len(in_csv)} metadata rows written → {meta_out}", flush=True)
 
     err_path = _pages_errors_path(ids_out)
     _write_errors(err_path, ["url", "reason"], failed)
@@ -618,9 +765,12 @@ def _retry_works_once(out: str, session: requests.Session) -> int:
     return left
 
 
-def _retry_pages_once(ids_out: str, session: requests.Session) -> tuple[list[str], int]:
+def _retry_pages_once(
+    ids_out: str, session: requests.Session, meta_out: str | None = None,
+) -> tuple[list[str], int]:
     """One pass over the failed listing pages from Step 2. Adds any new work
-    IDs to *ids_out*. Returns (new IDs, pages still failing temporarily)."""
+    IDs to *ids_out* (and, with *meta_out*, their listing metadata to that
+    CSV). Returns (new IDs, pages still failing temporarily)."""
     err_path = _pages_errors_path(ids_out)
     rows = _read_errors(err_path)
     if not rows:
@@ -644,10 +794,12 @@ def _retry_pages_once(ids_out: str, session: requests.Session) -> tuple[list[str
         if soup is None:
             still.append([url, _last_error])
             continue
-        for wid in _ids_from_soup(soup):
-            if wid not in seen:
-                seen.add(wid)
-                new_ids.append(wid)
+        page_new = [w for w in _ids_from_soup(soup) if w not in seen]
+        seen.update(page_new)
+        new_ids.extend(page_new)
+        if meta_out:
+            _append_rows(meta_out, [r for r in _rows_from_soup(soup)
+                                    if r["work_id"] in page_new])
 
     if new_ids:
         Path(ids_out).write_text("\n".join(known + new_ids) + "\n",
@@ -666,6 +818,7 @@ def retry_failed(
     session:  requests.Session,
     rounds:   int   = 1,
     pause_minutes: float = 0.0,
+    from_listings: bool = True,
 ) -> int:
     """
     Retry everything that failed temporarily (429, 5xx, timeouts), *rounds*
@@ -673,16 +826,18 @@ def retry_failed(
     (404, 403, Access Denied) are kept in the error logs but not retried.
 
     Each round: retries failed works from errors_<out>, then failed listing
-    pages from errors_<ids stem>.csv, and scrapes any work IDs those pages
-    turn up. Stops early once nothing is left. Returns how many works and
+    pages from errors_<ids stem>.csv. Works those pages turn up are written
+    to *out* from the listing (*from_listings*, the default) or scraped from
+    their work pages. Stops early once nothing is left. Returns how many works and
     pages still fail temporarily.
     """
     left = 0
     for rnd in range(1, rounds + 1):
         print(f"\n{'─'*60}\nRetry round {rnd}/{rounds}\n{'─'*60}", flush=True)
         left = _retry_works_once(out, session)
-        new_ids, pages_left = _retry_pages_once(ids_out, session)
-        if new_ids:
+        new_ids, pages_left = _retry_pages_once(
+            ids_out, session, meta_out=out if from_listings else None)
+        if new_ids and not from_listings:
             step3_collect_metadata(new_ids, session, out, resume=True)
             left = sum(_is_temporary(r[1] if len(r) > 1 else "")
                        for r in _read_errors(_works_errors_path(out)))
@@ -734,6 +889,10 @@ def _args() -> argparse.Namespace:
                    help="Step 3 output (default: ao3_metadata.csv)")
     p.add_argument("--step1-only", action="store_true",
                    help="Run Step 1 only (build page list, stop)")
+    p.add_argument("--work-pages", action="store_true",
+                   help="Collect metadata by visiting each work page (Step 3) "
+                        "instead of from the listing pages. One extra request "
+                        "per work; adds the published date")
     p.add_argument("--resume", action="store_true",
                    help="Step 3: append to existing CSV, skip done IDs")
     p.add_argument("--rounds", type=int, default=1, metavar="N",
@@ -752,7 +911,8 @@ def main() -> None:
     # ── Retry failures ───────────────────────────────────────────────────────
     if args.retry:
         left = retry_failed(args.ids_out, args.out, session,
-                            rounds=max(1, args.rounds), pause_minutes=args.pause)
+                            rounds=max(1, args.rounds), pause_minutes=args.pause,
+                            from_listings=not args.work_pages)
         sys.exit(1 if left else 0)
 
     # ── Step 2 only ──────────────────────────────────────────────────────────
@@ -761,10 +921,12 @@ def main() -> None:
         if not p.exists():
             sys.exit(f"File not found: {args.step2}")
         urls = [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
-        ids  = step2_collect_ids(urls, session, args.ids_out)
+        ids  = step2_collect_ids(urls, session, args.ids_out,
+                                 meta_out=None if args.work_pages else args.out)
         if not ids:
             sys.exit("No IDs collected.")
-        step3_collect_metadata(ids, session, args.out, resume=args.resume)
+        if args.work_pages:
+            step3_collect_metadata(ids, session, args.out, resume=args.resume)
         return
 
     # ── Step 3 only ──────────────────────────────────────────────────────────
@@ -811,9 +973,14 @@ def main() -> None:
         return
 
     print(f"\n── Step 2: Collect work IDs ─────────────────────────────────")
-    ids = step2_collect_ids(page_urls, session, args.ids_out)
+    ids = step2_collect_ids(page_urls, session, args.ids_out,
+                            meta_out=None if args.work_pages else args.out)
     if not ids:
         sys.exit("Step 2 collected no IDs.")
+    if not args.work_pages:
+        print(f"\nMetadata taken from the listing pages → {args.out} "
+              f"(Step 3 skipped; use --work-pages to visit each work).")
+        return
 
     print(f"\n── Step 3: Collect metadata ─────────────────────────────────")
     step3_collect_metadata(ids, session, args.out, resume=args.resume)
