@@ -11,9 +11,13 @@ Inspired by and compatible with [radiolarian/AO3Scraper](https://github.com/radi
 | Feature | Detail |
 |---|---|
 | **Metadata only** | Never downloads fic body text — faster and lighter |
-| **Three explicit steps** | Build page list → collect IDs → collect metadata. Each step saves its output to a plain text file you can inspect before the next step runs |
+| **Three explicit steps** | Build page list → collect IDs and metadata → (optionally) visit each work page. Each step saves its output to a plain text file you can inspect before the next step runs |
+| **One request per 20 works** | By default the metadata is read straight from the search/tag listing pages, so no individual work pages are visited. `--work-pages` visits each work instead (adds the published date) |
 | **Resumable** | Every output file is written incrementally; interrupted runs pick up where they left off with `--resume` |
 | **Fails fast, retry later** | Tries each URL up to 3 times (15 s → 30 s back-off) on timeouts, HTTP 429, 525 and 5xx, then logs the failure with a reason. `--retry` (or the notebook's retry cell) tries the failed pages and works again, as often as you like |
+| **Gentle on AO3's search servers** | Waits 30 s before each listing page (`--page-delay`) and 5 s before each work page |
+| **Stops when refused** | After 10 failures in a row (`--stop-after`) a run stops and leaves the rest for `--retry`, instead of retrying for hours |
+| **Failure diagnostics** | Each logged failure says who most likely refused it (AO3 rate limit, Cloudflare challenge, Cloudflare rate limit, server error), with the key headers and page title |
 | **AO3 ToS compliant** | Enforces a minimum 5-second delay between all requests |
 | **Notebook included** | `ao3_metadata_scraper.ipynb` is a fully documented Jupyter notebook version of the same pipeline |
 
@@ -35,9 +39,9 @@ Inspired by and compatible with [radiolarian/AO3Scraper](https://github.com/radi
 | `additional_tags` | Freeform tags |
 | `language` | Language the work is written in |
 | `series` | Series membership (if any) |
-| `published` | Original publication date |
+| `published` | Original publication date (only with `--work-pages`; listing pages don't show it) |
 | `status` | `Completed` or `Updated` |
-| `status_date` | Date of completion or last update |
+| `status_date` | Date of completion or last update, as YYYY-MM-DD. From listing pages, a work updated in the last 30 days only shows "3 days" etc., so its date is counted back from the day of the run and can be a day out |
 | `words` | Total word count |
 | `chapters` | Chapter count in `current/total` format |
 | `comments` | Comment count |
@@ -100,13 +104,17 @@ python ao3_metadata_scraper.py \
     --start-page 1 --end-page 62
 ```
 
-This runs all three steps and writes three output files:
+This builds the page list, then fetches each listing page once and writes three output files:
 
 ```
 ao3_pages.txt        ← Step 1: one listing-page URL per line
 ao3_work_ids.txt     ← Step 2: one numeric work ID per line
-ao3_metadata.csv     ← Step 3: one metadata row per work
+ao3_metadata.csv     ← Step 2: one metadata row per work, from the listing pages
 ```
+
+A listing page shows 20 works, so this needs about 1 request per 20 works. Every column is filled except `published`.
+
+To visit every work page instead (one extra request per work, and fills `published`), add `--work-pages`. Step 3 then writes `ao3_metadata.csv` from the work pages.
 
 ### Custom output filenames
 
@@ -189,9 +197,14 @@ step control:
   --start-page N      First listing page, inclusive (default: 1)
   --end-page N        Last listing page, inclusive (required with a URL)
   --step1-only        Build page list then stop
+  --work-pages        Visit each work page for metadata (Step 3) instead of
+                      reading it from the listing pages; adds `published`
   --resume            Step 3: append to existing CSV, skip already-done IDs
   --rounds N          --retry: passes over the failures (default: 1)
   --pause MIN         --retry: minutes between passes (default: 0)
+  --page-delay SEC    Seconds before each listing page (default: 30)
+  --stop-after N      Stop after N failures in a row, leave the rest for
+                      --retry; 0 = never (default: 10)
 
 other:
   --header AGENT      User-Agent suffix e.g. "MyProject/1.0; me@email.com"
@@ -220,15 +233,17 @@ Step 1 — Build page URL list            (no network requests)
 │   Writes all URLs to ao3_pages.txt.
 │   No HTTP requests — runs instantly.
 │
-Step 2 — Collect work IDs               (1 request per listing page)
+Step 2 — Collect work IDs and metadata  (1 request per listing page)
 │
 │   Fetches each URL from ao3_pages.txt.
 │   AO3 renders each work as <li id="work_NNNNNNN" class="work blurb group">.
 │   Extracts the numeric ID from that attribute.
 │   Deduplicates across pages, writes to ao3_work_ids.txt.
+│   By default also reads each blurb's title, author, tags, summary, series
+│   and stats, and writes them to ao3_metadata.csv.
 │   Pages that fail are logged to errors_ao3_work_ids.csv.
 │
-Step 3 — Collect metadata               (1 request per work)
+Step 3 — Collect metadata (--work-pages only)  (1 request per work)
 │
 │   Fetches /works/{id}?view_adult=true for each ID.
 │   (?view_adult=true bypasses the mature-content click-through gate.)
@@ -272,6 +287,26 @@ Constructing the URL for each page number directly (`?page=n`) requires no HTML 
 | Access Denied | Log and skip — locked or restricted work | Not retried |
 
 Back-off schedule: 15 s → 30 s, then give up after 3 attempts (about 45 s, or longer if AO3 sends a `Retry-After` header).
+
+**Early stop.** After 10 temporary failures in a row (`--stop-after`), the step stops. Everything it didn't try is logged with the reason `stopped early`, and `--retry` picks it up. When AO3 is refusing you, carrying on only makes the block last longer, so wait hours rather than minutes before retrying.
+
+**Diagnostics.** The error logs have a third column, `detail`, for example:
+
+```
+source=AO3 rate limit; server=cloudflare; retry-after=40; cf-ray=…; page=Retry later
+```
+
+`source` is a best guess from the response:
+
+| `source` | Meaning | What helps |
+|---|---|---|
+| `AO3 rate limit` | AO3's own limit ("Retry later") | Go slower: raise `--page-delay` |
+| `Cloudflare rate limit` | Cloudflare error 1015 | Stop for several hours, then go slower |
+| `Cloudflare challenge` | A bot check a script can't pass (`cf-mitigated: challenge`) | Not a speed problem; contact AO3/OTW about research access |
+| `Cloudflare error page` | Cloudflare couldn't reach AO3 | Retry later |
+| `AO3 server error` | AO3 overloaded or down | Retry later, ideally at a quieter time |
+
+At the end of each step the scraper prints how many failures came from each source.
 
 ---
 

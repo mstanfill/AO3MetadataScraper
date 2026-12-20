@@ -16,9 +16,11 @@ Step 2 — Collect work IDs
     extracts every work ID, and writes them to a second text file.
     20 work IDs per listing page is normal.
 
-Step 3 — Collect metadata
-    Reads the work IDs file from Step 2, fetches each individual work page,
-    extracts all metadata fields, and streams rows into a CSV.
+Step 3 — Collect metadata (optional, --work-pages)
+    By default Step 2 already writes the metadata CSV from what each listing
+    page shows, so no work pages are visited. With --work-pages, Step 3
+    instead fetches each individual work page (one extra request per work),
+    which also gives the original published date.
     Body text is never downloaded.
 
 All three steps are resumable: each output file is written incrementally
@@ -35,6 +37,9 @@ Usage
     python ao3_metadata_scraper.py \\
         "https://archiveofourown.org/works?tag_id=Sherlock+%28TV%29" \\
         --start-page 10 --end-page 20
+
+    # Visit every work page too (slower; adds the published date)
+    python ao3_metadata_scraper.py <url> --end-page 62 --work-pages
 
     # Run steps individually
     python ao3_metadata_scraper.py <url> --start-page 1 --end-page 5 --step1-only
@@ -63,6 +68,7 @@ import os
 import re
 import sys
 import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
 
@@ -75,6 +81,10 @@ from bs4 import BeautifulSoup
 # =============================================================================
 
 REQUEST_DELAY: float = 5.0   # seconds between every request — AO3 ToS minimum
+PAGE_DELAY:    float = 30.0  # seconds before each listing (search/tag) page —
+                             # AO3's search servers refuse requests far more often
+STOP_AFTER_FAILURES: int = 10  # stop a run after this many failures in a row
+                               # (0 = never); the rest are left for --retry
 MAX_RETRIES:   int   = 3     # attempts per URL; failures are retried later
 RETRY_DELAY:   float = 15.0  # base back-off in seconds (doubles each attempt)
 REQUEST_TIMEOUT: int = 60    # seconds per request — AO3 can be slow under load
@@ -120,18 +130,82 @@ def _retry_after(resp: requests.Response) -> float:
 # retry step can tell temporary failures (429, 5xx, timeouts) from permanent
 # ones (404, 403, Access Denied).
 _last_error = ""
+_last_detail = ""   # headers / page title of the last failure
 
 
-def _fail(reason: str) -> None:
-    global _last_error
-    _last_error = reason
+def _fail(reason: str, detail: str = "") -> None:
+    global _last_error, _last_detail
+    _last_error, _last_detail = reason, detail
 
 
-def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
+def _source(resp) -> str:
+    """Best guess at who refused a request, from its headers and page."""
+    h = {k.lower(): v for k, v in resp.headers.items()}
+    body = (resp.text or "")[:5000]
+    if (h.get("cf-mitigated", "").lower() == "challenge"
+            or "Just a moment" in body or "challenge-platform" in body):
+        return "Cloudflare challenge"
+    if "1015" in body and "rate limited" in body.lower():
+        return "Cloudflare rate limit"
+    if body.lstrip().startswith("Retry later"):
+        return "AO3 rate limit"
+    if resp.status_code >= 500 and ("Cloudflare Ray ID" in body
+                                    or "cf-error-details" in body):
+        return "Cloudflare error page"
+    if resp.status_code >= 500:
+        return "AO3 server error"
+    return f"unrecognised HTTP {resp.status_code} page"
+
+
+def _describe(resp) -> str:
+    """One-line diagnostic for the error logs: source, key headers, page title."""
+    h = {k.lower(): v for k, v in resp.headers.items()}
+    body = resp.text or ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", body, re.S | re.I)
+    page = re.sub(r"<[^>]+>", " ", m.group(1) if m else body[:500])
+    parts = [f"source={_source(resp)}"]
+    for k in ("server", "cf-mitigated", "retry-after", "cf-ray"):
+        if h.get(k):
+            parts.append(f"{k}={h[k]}")
+    parts.append("page=" + " ".join(page.split())[:120])
+    return "; ".join(parts)
+
+
+def _failure_summary(rows: list[list[str]]) -> str:
+    """Count logged failures by their likely source (the detail column)."""
+    counts: dict[str, int] = {}
+    for r in rows:
+        detail = r[2] if len(r) > 2 else ""
+        if detail.startswith("source="):
+            src = detail.split(";")[0][len("source="):]
+        elif r[1:2] == ["stopped early"]:
+            src = "not tried (stopped early)"
+        else:
+            src = r[1] if len(r) > 1 else "unknown"
+        counts[src] = counts.get(src, 0) + 1
+    return ", ".join(f"{k}: {v}" for k, v in
+                     sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def _stop_early(streak: int) -> bool:
+    """True (with a message) once STOP_AFTER_FAILURES temporary failures in
+    a row have happened. 0 turns the early stop off."""
+    if not STOP_AFTER_FAILURES or streak < STOP_AFTER_FAILURES:
+        return False
+    print(f"\n  ✋ Stopped early: {streak} requests in a row failed "
+          f"(last: {_last_error}; {_last_detail}).\n"
+          f"     The rest are logged as 'stopped early' for the retry step. "
+          f"Wait a while (hours, not minutes) before retrying.", flush=True)
+    return True
+
+
+def fetch(url: str, session: requests.Session,
+          delay: float | None = None) -> BeautifulSoup | None:
     """
     GET *url* and return a BeautifulSoup, or None on failure.
 
-    Sleeps REQUEST_DELAY seconds first (AO3 ToS compliance). Tries up to
+    Sleeps *delay* seconds first (default REQUEST_DELAY, the AO3 ToS
+    minimum; listing pages use PAGE_DELAY). Tries up to
     MAX_RETRIES times, with exponential back-off on any status in
     _RETRY_STATUSES or a network/timeout exception, honouring AO3's
     Retry-After header when it is longer.
@@ -145,7 +219,7 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
     retry step (``--retry`` / the notebook's retry cell) tries them again
     later. The reason for the last failure is kept in ``_last_error``.
     """
-    time.sleep(REQUEST_DELAY)
+    time.sleep(REQUEST_DELAY if delay is None else max(REQUEST_DELAY, delay))
 
     wait = RETRY_DELAY
     for attempt in range(1, MAX_RETRIES + 1):
@@ -158,20 +232,20 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
 
             if resp.status_code not in _RETRY_STATUSES:
                 # 404, 403, etc. — permanent, not worth retrying
-                _fail(f"HTTP {resp.status_code}")
+                _fail(f"HTTP {resp.status_code}", _describe(resp))
                 print(f"  HTTP {resp.status_code}: {url}", flush=True)
                 return None
 
-            _fail(f"HTTP {resp.status_code}")
+            _fail(f"HTTP {resp.status_code}", _describe(resp))
             wait = max(wait, _retry_after(resp))
             problem = f"HTTP {resp.status_code}"
 
         except requests.exceptions.Timeout:
-            _fail("timeout")
+            _fail("timeout", f"no response within {REQUEST_TIMEOUT}s")
             problem = f"Timed out after {REQUEST_TIMEOUT}s"
 
         except requests.RequestException as exc:
-            _fail(f"network error: {type(exc).__name__}")
+            _fail(f"network error: {type(exc).__name__}", str(exc)[:200])
             problem = f"Network error: {exc}"
 
         if last:
@@ -307,13 +381,143 @@ def _ids_from_soup(soup: BeautifulSoup) -> list[str]:
     return ids
 
 
+# -----------------------------------------------------------------------------
+# Metadata straight from listing pages ("blurbs")
+# -----------------------------------------------------------------------------
+# Each entry on a search/tag listing page already shows nearly everything a
+# work page does. Reading it there saves one request per work. The only field
+# a listing does not show is the original "published" date (left empty).
+
+_AGO_UNITS = {"minute": 1 / 1440, "hour": 1 / 24, "day": 1, "month": 30, "year": 365}
+
+
+def _btext(tag) -> str:
+    return tag.get_text(" ", strip=True) if tag else ""
+
+
+def _blurb_date(text: str, today: date | None = None) -> str:
+    """
+    Listing dates are "05 Dec 2026", or "3 days" / "about 5 hours" for works
+    updated in the last 30 days. Return YYYY-MM-DD (relative dates are
+    counted back from today, so they can be a day out).
+    """
+    text = text.strip()
+    try:
+        return datetime.strptime(text, "%d %b %Y").date().isoformat()
+    except ValueError:
+        pass
+    today = today or date.today()
+    if re.search(r"less than|half a minute", text):
+        return today.isoformat()
+    m = re.search(r"(\d+)?\s*(minute|hour|day|month|year)", text)
+    if not m:
+        return text
+    n = int(m.group(1) or 1)
+    return (today - timedelta(days=n * _AGO_UNITS[m.group(2)])).isoformat()
+
+
+def _blurb_row(li, today: date | None = None) -> dict | None:
+    """Metadata dict for one <li class="work blurb"> listing entry, or None."""
+    wid = re.sub(r"^work_", "", li.get("id", "")).split()[0]
+    header = li.find("div", class_="header")
+    h4 = header.find("h4", class_="heading") if header else None
+    if not wid.isdigit() or h4 is None:
+        return None
+
+    title_a = h4.find("a", href=re.compile(r"/works/\d+"))
+    if title_a is None:
+        return None               # unrevealed ("mystery") works show nothing
+    authors = [a.get_text(strip=True) for a in h4.find_all("a", rel="author")]
+    if authors:
+        author = ", ".join(authors)
+    else:
+        author = "Anonymous" if "Anonymous" in h4.get_text() else ""
+
+    def tag_list(scope, cls):
+        if scope is None:
+            return ""
+        return ", ".join(a.get_text(strip=True)
+                         for item in scope.find_all("li", class_=cls)
+                         for a in item.find_all("a", class_="tag"))
+
+    req = header.find("ul", class_="required-tags")
+
+    def symbol(cls):
+        s = req.find("span", class_=cls) if req else None
+        return s.get("title", "") if s else ""
+
+    wip = req.find("span", class_="iswip") if req else None
+    complete = bool(wip) and "complete-yes" in wip.get("class", [])
+    fandoms = header.find("h5", class_="fandoms")
+    tags = li.find("ul", class_="tags")
+    bq = li.find("blockquote", class_="summary")
+    series = li.find("ul", class_="series")
+    stats = li.find("dl", class_="stats")
+
+    def stat(cls, missing=""):
+        dd = stats.find("dd", class_=cls) if stats else None
+        return dd.get_text(strip=True) if dd else missing
+
+    return {
+        "work_id": wid,
+        "title": _btext(title_a),
+        "author": author,
+        "rating": symbol("rating"),
+        "warnings": tag_list(tags, "warnings"),
+        "category": symbol("category"),
+        "fandom": ", ".join(a.get_text(strip=True) for a in
+                            fandoms.find_all("a", class_="tag")) if fandoms else "",
+        "relationship": tag_list(tags, "relationships"),
+        "character": tag_list(tags, "characters"),
+        "additional_tags": tag_list(tags, "freeforms"),
+        "language": stat("language"),
+        "series": "; ".join(_btext(s) for s in series.find_all("li")) if series else "",
+        "published": "",                       # not shown on listing pages
+        "status": "Completed" if complete else "Updated",
+        "status_date": _blurb_date(_btext(header.find("p", class_="datetime")), today),
+        "words": stat("words"),
+        "chapters": stat("chapters"),
+        # comments/kudos/bookmarks are left out of a listing when they are 0
+        "comments": stat("comments", "0"),
+        "kudos": stat("kudos", "0"),
+        "bookmarks": stat("bookmarks", "0"),
+        "hits": stat("hits"),
+        "summary": bq.get_text(separator="\n", strip=True) if bq else "",
+    }
+
+
+def _rows_from_soup(soup: BeautifulSoup) -> list[dict]:
+    """Metadata rows for every work on one listing page."""
+    rows = []
+    for li in soup.find_all("li", id=re.compile(r"^work_\d+")):
+        row = _blurb_row(li)
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _append_rows(path: str, rows: list[dict]) -> None:
+    """Append metadata rows to a CSV, writing the header if it is new."""
+    new_file = not os.path.exists(path) or os.path.getsize(path) == 0
+    with open(path, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=METADATA_COLUMNS, extrasaction="ignore")
+        if new_file:
+            w.writeheader()
+        w.writerows(rows)
+
+
 def step2_collect_ids(
     page_urls: list[str],
     session:   requests.Session,
     ids_out:   str,
+    meta_out:  str | None = None,
 ) -> list[str]:
     """
     Fetch every listing page URL and extract work IDs into *ids_out*.
+
+    With *meta_out*, also writes each work's metadata, as shown on the
+    listing page, to that CSV (a fresh file each run). Step 3 is then not
+    needed; only the "published" date is missing.
 
     Pages that fail are logged with a reason to errors_<ids stem>.csv
     for the retry step.
@@ -323,6 +527,7 @@ def step2_collect_ids(
     page_urls : list of page URLs from Step 1
     session   : active requests.Session
     ids_out   : path to write the work-IDs file (one ID per line)
+    meta_out  : optional metadata CSV to fill from the listing pages
 
     Returns
     -------
@@ -331,22 +536,36 @@ def step2_collect_ids(
     total     = len(page_urls)
     all_ids: list[str] = []
     failed: list[list[str]] = []
+    in_csv: set[str] = set()
+    if meta_out and os.path.exists(meta_out):
+        os.remove(meta_out)                    # fresh metadata file each run
 
     print(f"\n{'─'*60}", flush=True)
-    print(f"Step 2: fetching {total} listing page(s) → {ids_out}", flush=True)
+    print(f"Step 2: fetching {total} listing page(s) → {ids_out}"
+          + (f" + {meta_out}" if meta_out else ""), flush=True)
     print(f"{'─'*60}\n", flush=True)
 
+    streak = 0
     for i, url in enumerate(page_urls, start=1):
         print(f"  [{i:>{len(str(total))}}/{total}] {url}", flush=True)
-        soup = fetch(url, session)
+        soup = fetch(url, session, delay=PAGE_DELAY)
 
         if soup is None:
-            failed.append([url, _last_error])
+            failed.append([url, _last_error, _last_detail])
             print(f"    fetch failed — logged for retry.", flush=True)
+            streak = streak + 1 if _is_temporary(_last_error) else 0
+            if _stop_early(streak):
+                failed += [[u, "stopped early", ""] for u in page_urls[i:]]
+                break
             continue
+        streak = 0
 
         page_ids = _ids_from_soup(soup)
         all_ids.extend(page_ids)
+        if meta_out:
+            rows = [r for r in _rows_from_soup(soup) if r["work_id"] not in in_csv]
+            in_csv.update(r["work_id"] for r in rows)
+            _append_rows(meta_out, rows)
         print(f"    {len(page_ids)} IDs found  (running total: {len(all_ids)})",
               flush=True)
 
@@ -363,12 +582,15 @@ def step2_collect_ids(
 
     Path(ids_out).write_text("\n".join(unique) + "\n", encoding="utf-8")
     print(f"\n  ✓ {len(unique)} work IDs written → {ids_out}", flush=True)
+    if meta_out:
+        print(f"  ✓ {len(in_csv)} metadata rows written → {meta_out}", flush=True)
 
     err_path = _pages_errors_path(ids_out)
-    _write_errors(err_path, ["url", "reason"], failed)
+    _write_errors(err_path, ["url", "reason", "detail"], failed)
     if failed:
         print(f"  {len(failed)} page(s) failed → {err_path} "
-              f"(use the retry step to try them again)", flush=True)
+              f"(retry them later)", flush=True)
+        print(f"  Failures by likely source — {_failure_summary(failed)}", flush=True)
     return unique
 
 
@@ -526,7 +748,7 @@ def step3_collect_metadata(
                      newline="", encoding="utf-8")
     err_w     = csv.writer(ferr)
     if not resume:
-        err_w.writerow(["work_id", "reason"])
+        err_w.writerow(["work_id", "reason", "detail"])
 
     todo  = [wid for wid in work_ids if wid not in done]
     total = len(todo)
@@ -537,19 +759,26 @@ def step3_collect_metadata(
     print(f"{'─'*60}\n", flush=True)
 
     written: list[dict] = []
+    streak = 0
     try:
         for i, wid in enumerate(todo, start=1):
             print(f"  [{i:>{w}}/{total}] {wid} … ", end="", flush=True)
             row = _scrape_one(wid, session)
             if row:
+                streak = 0
                 writer.writerow(row)
                 fout.flush()
                 written.append(row)
                 print(f"✓  {row['title'][:55]}", flush=True)
             else:
-                err_w.writerow([wid, _last_error])
+                err_w.writerow([wid, _last_error, _last_detail])
                 ferr.flush()
                 print(f"✗  ({_last_error}, logged)", flush=True)
+                streak = streak + 1 if _is_temporary(_last_error) else 0
+                if _stop_early(streak):
+                    err_w.writerows([[x, "stopped early", ""] for x in todo[i:]])
+                    ferr.flush()
+                    break
     finally:
         fout.close()
         ferr.close()
@@ -575,24 +804,25 @@ def _retry_works_once(out: str, session: requests.Session) -> int:
         with open(out, newline="", encoding="utf-8") as f:
             done = {r.get("work_id", "").strip() for r in csv.DictReader(f)}
 
-    latest: dict[str, str] = {}            # work_id → latest reason
+    latest: dict[str, list[str]] = {}      # work_id → latest log row
     for row in _read_errors(err_path):
         wid = row[0].strip()
         if wid not in done:
-            latest[wid] = row[1] if len(row) > 1 else ""
-    todo = [w for w, r in latest.items() if _is_temporary(r)]
-    permanent = [[w, r] for w, r in latest.items() if not _is_temporary(r)]
+            latest[wid] = [wid] + (row[1:] if len(row) > 1 else [""])
+    todo = [w for w, r in latest.items() if _is_temporary(r[1])]
+    permanent = [r for r in latest.values() if not _is_temporary(r[1])]
 
     if not todo:
         print(f"  Works: nothing to retry in {err_path}"
               f" ({len(permanent)} permanent failure(s) kept).", flush=True)
-        _write_errors(err_path, ["work_id", "reason"], permanent)
+        _write_errors(err_path, ["work_id", "reason", "detail"], permanent)
         return 0
 
     print(f"  Works: retrying {len(todo)} failed work(s) …", flush=True)
     new_file = not os.path.exists(out) or os.path.getsize(out) == 0
     still: list[list[str]] = []
     recovered = 0
+    streak = 0
     w = len(str(len(todo)))
     with open(out, "a", newline="", encoding="utf-8") as fout:
         writer = csv.DictWriter(fout, fieldnames=METADATA_COLUMNS,
@@ -603,24 +833,34 @@ def _retry_works_once(out: str, session: requests.Session) -> int:
             print(f"  [{i:>{w}}/{len(todo)}] {wid} … ", end="", flush=True)
             row = _scrape_one(wid, session)
             if row:
+                streak = 0
                 writer.writerow(row)
                 fout.flush()
                 recovered += 1
                 print(f"✓  {row['title'][:55]}", flush=True)
             else:
-                still.append([wid, _last_error])
+                still.append([wid, _last_error, _last_detail])
                 print(f"✗  ({_last_error})", flush=True)
+                streak = streak + 1 if _is_temporary(_last_error) else 0
+                if _stop_early(streak):
+                    still += [latest[x] for x in todo[i:]]
+                    break
 
-    _write_errors(err_path, ["work_id", "reason"], permanent + still)
-    left = sum(_is_temporary(r) for _, r in still)
+    _write_errors(err_path, ["work_id", "reason", "detail"], permanent + still)
+    left = sum(_is_temporary(r[1]) for r in still)
     print(f"  Works: {recovered} recovered, {left} still failing, "
           f"{len(permanent) + len(still) - left} permanent.", flush=True)
+    if still:
+        print(f"  Failures by likely source — {_failure_summary(still)}", flush=True)
     return left
 
 
-def _retry_pages_once(ids_out: str, session: requests.Session) -> tuple[list[str], int]:
+def _retry_pages_once(
+    ids_out: str, session: requests.Session, meta_out: str | None = None,
+) -> tuple[list[str], int]:
     """One pass over the failed listing pages from Step 2. Adds any new work
-    IDs to *ids_out*. Returns (new IDs, pages still failing temporarily)."""
+    IDs to *ids_out* (and, with *meta_out*, their listing metadata to that
+    CSV). Returns (new IDs, pages still failing temporarily)."""
     err_path = _pages_errors_path(ids_out)
     rows = _read_errors(err_path)
     if not rows:
@@ -638,25 +878,36 @@ def _retry_pages_once(ids_out: str, session: requests.Session) -> tuple[list[str
     seen = set(known)
     new_ids: list[str] = []
     still: list[list[str]] = []
-    for url in todo:
+    by_url = {r[0]: r for r in rows}
+    streak = 0
+    for i, url in enumerate(todo, start=1):
         print(f"  {url}", flush=True)
-        soup = fetch(url, session)
+        soup = fetch(url, session, delay=PAGE_DELAY)
         if soup is None:
-            still.append([url, _last_error])
+            still.append([url, _last_error, _last_detail])
+            streak = streak + 1 if _is_temporary(_last_error) else 0
+            if _stop_early(streak):
+                still += [by_url[u] for u in todo[i:]]
+                break
             continue
-        for wid in _ids_from_soup(soup):
-            if wid not in seen:
-                seen.add(wid)
-                new_ids.append(wid)
+        streak = 0
+        page_new = [w for w in _ids_from_soup(soup) if w not in seen]
+        seen.update(page_new)
+        new_ids.extend(page_new)
+        if meta_out:
+            _append_rows(meta_out, [r for r in _rows_from_soup(soup)
+                                    if r["work_id"] in page_new])
 
     if new_ids:
         Path(ids_out).write_text("\n".join(known + new_ids) + "\n",
                                  encoding="utf-8")
-    _write_errors(err_path, ["url", "reason"], permanent + still)
-    left = sum(_is_temporary(r) for _, r in still)
+    _write_errors(err_path, ["url", "reason", "detail"], permanent + still)
+    left = sum(_is_temporary(r[1]) for r in still)
     print(f"  Pages: {len(todo) - len(still)} recovered "
           f"({len(new_ids)} new work IDs added to {ids_out}), "
           f"{left} still failing.", flush=True)
+    if still:
+        print(f"  Failures by likely source — {_failure_summary(still)}", flush=True)
     return new_ids, left
 
 
@@ -666,6 +917,7 @@ def retry_failed(
     session:  requests.Session,
     rounds:   int   = 1,
     pause_minutes: float = 0.0,
+    from_listings: bool = True,
 ) -> int:
     """
     Retry everything that failed temporarily (429, 5xx, timeouts), *rounds*
@@ -673,16 +925,18 @@ def retry_failed(
     (404, 403, Access Denied) are kept in the error logs but not retried.
 
     Each round: retries failed works from errors_<out>, then failed listing
-    pages from errors_<ids stem>.csv, and scrapes any work IDs those pages
-    turn up. Stops early once nothing is left. Returns how many works and
+    pages from errors_<ids stem>.csv. Works those pages turn up are written
+    to *out* from the listing (*from_listings*, the default) or scraped from
+    their work pages. Stops early once nothing is left. Returns how many works and
     pages still fail temporarily.
     """
     left = 0
     for rnd in range(1, rounds + 1):
         print(f"\n{'─'*60}\nRetry round {rnd}/{rounds}\n{'─'*60}", flush=True)
         left = _retry_works_once(out, session)
-        new_ids, pages_left = _retry_pages_once(ids_out, session)
-        if new_ids:
+        new_ids, pages_left = _retry_pages_once(
+            ids_out, session, meta_out=out if from_listings else None)
+        if new_ids and not from_listings:
             step3_collect_metadata(new_ids, session, out, resume=True)
             left = sum(_is_temporary(r[1] if len(r) > 1 else "")
                        for r in _read_errors(_works_errors_path(out)))
@@ -734,25 +988,37 @@ def _args() -> argparse.Namespace:
                    help="Step 3 output (default: ao3_metadata.csv)")
     p.add_argument("--step1-only", action="store_true",
                    help="Run Step 1 only (build page list, stop)")
+    p.add_argument("--work-pages", action="store_true",
+                   help="Collect metadata by visiting each work page (Step 3) "
+                        "instead of from the listing pages. One extra request "
+                        "per work; adds the published date")
     p.add_argument("--resume", action="store_true",
                    help="Step 3: append to existing CSV, skip done IDs")
     p.add_argument("--rounds", type=int, default=1, metavar="N",
                    help="--retry: number of passes over the failures (default: 1)")
     p.add_argument("--pause", type=float, default=0.0, metavar="MIN",
                    help="--retry: minutes to wait between passes (default: 0)")
+    p.add_argument("--page-delay", type=float, default=PAGE_DELAY, metavar="SEC",
+                   help=f"Seconds before each listing page (default: {PAGE_DELAY:g})")
+    p.add_argument("--stop-after", type=int, default=STOP_AFTER_FAILURES, metavar="N",
+                   help="Stop a run after N failures in a row and leave the rest "
+                        f"for --retry; 0 = never (default: {STOP_AFTER_FAILURES})")
     p.add_argument("--header", default="", metavar="AGENT",
                    help='User-Agent suffix e.g. "MyProject/1.0; me@email.com"')
     return p.parse_args()
 
 
 def main() -> None:
+    global PAGE_DELAY, STOP_AFTER_FAILURES
     args    = _args()
+    PAGE_DELAY, STOP_AFTER_FAILURES = args.page_delay, max(0, args.stop_after)
     session = make_session(args.header)
 
     # ── Retry failures ───────────────────────────────────────────────────────
     if args.retry:
         left = retry_failed(args.ids_out, args.out, session,
-                            rounds=max(1, args.rounds), pause_minutes=args.pause)
+                            rounds=max(1, args.rounds), pause_minutes=args.pause,
+                            from_listings=not args.work_pages)
         sys.exit(1 if left else 0)
 
     # ── Step 2 only ──────────────────────────────────────────────────────────
@@ -761,10 +1027,12 @@ def main() -> None:
         if not p.exists():
             sys.exit(f"File not found: {args.step2}")
         urls = [ln.strip() for ln in p.read_text().splitlines() if ln.strip()]
-        ids  = step2_collect_ids(urls, session, args.ids_out)
+        ids  = step2_collect_ids(urls, session, args.ids_out,
+                                 meta_out=None if args.work_pages else args.out)
         if not ids:
             sys.exit("No IDs collected.")
-        step3_collect_metadata(ids, session, args.out, resume=args.resume)
+        if args.work_pages:
+            step3_collect_metadata(ids, session, args.out, resume=args.resume)
         return
 
     # ── Step 3 only ──────────────────────────────────────────────────────────
@@ -811,9 +1079,14 @@ def main() -> None:
         return
 
     print(f"\n── Step 2: Collect work IDs ─────────────────────────────────")
-    ids = step2_collect_ids(page_urls, session, args.ids_out)
+    ids = step2_collect_ids(page_urls, session, args.ids_out,
+                            meta_out=None if args.work_pages else args.out)
     if not ids:
         sys.exit("Step 2 collected no IDs.")
+    if not args.work_pages:
+        print(f"\nMetadata taken from the listing pages → {args.out} "
+              f"(Step 3 skipped; use --work-pages to visit each work).")
+        return
 
     print(f"\n── Step 3: Collect metadata ─────────────────────────────────")
     step3_collect_metadata(ids, session, args.out, resume=args.resume)
