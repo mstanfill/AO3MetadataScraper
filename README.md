@@ -15,6 +15,9 @@ Inspired by and compatible with [radiolarian/AO3Scraper](https://github.com/radi
 | **One request per 20 works** | By default the metadata is read straight from the search/tag listing pages, so no individual work pages are visited. `--work-pages` visits each work instead (adds the published date) |
 | **Resumable** | Every output file is written incrementally; interrupted runs pick up where they left off with `--resume` |
 | **Fails fast, retry later** | Tries each URL up to 3 times (15 s → 30 s back-off) on timeouts, HTTP 429, 525 and 5xx, then logs the failure with a reason. `--retry` (or the notebook's retry cell) tries the failed pages and works again, as often as you like |
+| **Gentle on AO3's search servers** | Waits 30 s before each listing page (`--page-delay`) and 5 s before each work page |
+| **Stops when refused** | After 10 failures in a row (`--stop-after`) a run stops and leaves the rest for `--retry`, instead of retrying for hours |
+| **Failure diagnostics** | Each logged failure says who most likely refused it (AO3 rate limit, Cloudflare challenge, Cloudflare rate limit, server error), with the key headers and page title |
 | **AO3 ToS compliant** | Enforces a minimum 5-second delay between all requests |
 | **Notebook included** | `ao3_metadata_scraper.ipynb` is a fully documented Jupyter notebook version of the same pipeline |
 
@@ -199,6 +202,9 @@ step control:
   --resume            Step 3: append to existing CSV, skip already-done IDs
   --rounds N          --retry: passes over the failures (default: 1)
   --pause MIN         --retry: minutes between passes (default: 0)
+  --page-delay SEC    Seconds before each listing page (default: 30)
+  --stop-after N      Stop after N failures in a row, leave the rest for
+                      --retry; 0 = never (default: 10)
 
 other:
   --header AGENT      User-Agent suffix e.g. "MyProject/1.0; me@email.com"
@@ -281,6 +287,26 @@ Constructing the URL for each page number directly (`?page=n`) requires no HTML 
 | Access Denied | Log and skip — locked or restricted work | Not retried |
 
 Back-off schedule: 15 s → 30 s, then give up after 3 attempts (about 45 s, or longer if AO3 sends a `Retry-After` header).
+
+**Early stop.** After 10 temporary failures in a row (`--stop-after`), the step stops. Everything it didn't try is logged with the reason `stopped early`, and `--retry` picks it up. When AO3 is refusing you, carrying on only makes the block last longer, so wait hours rather than minutes before retrying.
+
+**Diagnostics.** The error logs have a third column, `detail`, for example:
+
+```
+source=AO3 rate limit; server=cloudflare; retry-after=40; cf-ray=…; page=Retry later
+```
+
+`source` is a best guess from the response:
+
+| `source` | Meaning | What helps |
+|---|---|---|
+| `AO3 rate limit` | AO3's own limit ("Retry later") | Go slower: raise `--page-delay` |
+| `Cloudflare rate limit` | Cloudflare error 1015 | Stop for several hours, then go slower |
+| `Cloudflare challenge` | A bot check a script can't pass (`cf-mitigated: challenge`) | Not a speed problem; contact AO3/OTW about research access |
+| `Cloudflare error page` | Cloudflare couldn't reach AO3 | Retry later |
+| `AO3 server error` | AO3 overloaded or down | Retry later, ideally at a quieter time |
+
+At the end of each step the scraper prints how many failures came from each source.
 
 ---
 

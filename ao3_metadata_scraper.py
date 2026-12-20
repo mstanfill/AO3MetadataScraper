@@ -81,6 +81,10 @@ from bs4 import BeautifulSoup
 # =============================================================================
 
 REQUEST_DELAY: float = 5.0   # seconds between every request — AO3 ToS minimum
+PAGE_DELAY:    float = 30.0  # seconds before each listing (search/tag) page —
+                             # AO3's search servers refuse requests far more often
+STOP_AFTER_FAILURES: int = 10  # stop a run after this many failures in a row
+                               # (0 = never); the rest are left for --retry
 MAX_RETRIES:   int   = 3     # attempts per URL; failures are retried later
 RETRY_DELAY:   float = 15.0  # base back-off in seconds (doubles each attempt)
 REQUEST_TIMEOUT: int = 60    # seconds per request — AO3 can be slow under load
@@ -126,18 +130,82 @@ def _retry_after(resp: requests.Response) -> float:
 # retry step can tell temporary failures (429, 5xx, timeouts) from permanent
 # ones (404, 403, Access Denied).
 _last_error = ""
+_last_detail = ""   # headers / page title of the last failure
 
 
-def _fail(reason: str) -> None:
-    global _last_error
-    _last_error = reason
+def _fail(reason: str, detail: str = "") -> None:
+    global _last_error, _last_detail
+    _last_error, _last_detail = reason, detail
 
 
-def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
+def _source(resp) -> str:
+    """Best guess at who refused a request, from its headers and page."""
+    h = {k.lower(): v for k, v in resp.headers.items()}
+    body = (resp.text or "")[:5000]
+    if (h.get("cf-mitigated", "").lower() == "challenge"
+            or "Just a moment" in body or "challenge-platform" in body):
+        return "Cloudflare challenge"
+    if "1015" in body and "rate limited" in body.lower():
+        return "Cloudflare rate limit"
+    if body.lstrip().startswith("Retry later"):
+        return "AO3 rate limit"
+    if resp.status_code >= 500 and ("Cloudflare Ray ID" in body
+                                    or "cf-error-details" in body):
+        return "Cloudflare error page"
+    if resp.status_code >= 500:
+        return "AO3 server error"
+    return f"unrecognised HTTP {resp.status_code} page"
+
+
+def _describe(resp) -> str:
+    """One-line diagnostic for the error logs: source, key headers, page title."""
+    h = {k.lower(): v for k, v in resp.headers.items()}
+    body = resp.text or ""
+    m = re.search(r"<title[^>]*>(.*?)</title>", body, re.S | re.I)
+    page = re.sub(r"<[^>]+>", " ", m.group(1) if m else body[:500])
+    parts = [f"source={_source(resp)}"]
+    for k in ("server", "cf-mitigated", "retry-after", "cf-ray"):
+        if h.get(k):
+            parts.append(f"{k}={h[k]}")
+    parts.append("page=" + " ".join(page.split())[:120])
+    return "; ".join(parts)
+
+
+def _failure_summary(rows: list[list[str]]) -> str:
+    """Count logged failures by their likely source (the detail column)."""
+    counts: dict[str, int] = {}
+    for r in rows:
+        detail = r[2] if len(r) > 2 else ""
+        if detail.startswith("source="):
+            src = detail.split(";")[0][len("source="):]
+        elif r[1:2] == ["stopped early"]:
+            src = "not tried (stopped early)"
+        else:
+            src = r[1] if len(r) > 1 else "unknown"
+        counts[src] = counts.get(src, 0) + 1
+    return ", ".join(f"{k}: {v}" for k, v in
+                     sorted(counts.items(), key=lambda kv: -kv[1]))
+
+
+def _stop_early(streak: int) -> bool:
+    """True (with a message) once STOP_AFTER_FAILURES temporary failures in
+    a row have happened. 0 turns the early stop off."""
+    if not STOP_AFTER_FAILURES or streak < STOP_AFTER_FAILURES:
+        return False
+    print(f"\n  ✋ Stopped early: {streak} requests in a row failed "
+          f"(last: {_last_error}; {_last_detail}).\n"
+          f"     The rest are logged as 'stopped early' for the retry step. "
+          f"Wait a while (hours, not minutes) before retrying.", flush=True)
+    return True
+
+
+def fetch(url: str, session: requests.Session,
+          delay: float | None = None) -> BeautifulSoup | None:
     """
     GET *url* and return a BeautifulSoup, or None on failure.
 
-    Sleeps REQUEST_DELAY seconds first (AO3 ToS compliance). Tries up to
+    Sleeps *delay* seconds first (default REQUEST_DELAY, the AO3 ToS
+    minimum; listing pages use PAGE_DELAY). Tries up to
     MAX_RETRIES times, with exponential back-off on any status in
     _RETRY_STATUSES or a network/timeout exception, honouring AO3's
     Retry-After header when it is longer.
@@ -151,7 +219,7 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
     retry step (``--retry`` / the notebook's retry cell) tries them again
     later. The reason for the last failure is kept in ``_last_error``.
     """
-    time.sleep(REQUEST_DELAY)
+    time.sleep(REQUEST_DELAY if delay is None else max(REQUEST_DELAY, delay))
 
     wait = RETRY_DELAY
     for attempt in range(1, MAX_RETRIES + 1):
@@ -164,20 +232,20 @@ def fetch(url: str, session: requests.Session) -> BeautifulSoup | None:
 
             if resp.status_code not in _RETRY_STATUSES:
                 # 404, 403, etc. — permanent, not worth retrying
-                _fail(f"HTTP {resp.status_code}")
+                _fail(f"HTTP {resp.status_code}", _describe(resp))
                 print(f"  HTTP {resp.status_code}: {url}", flush=True)
                 return None
 
-            _fail(f"HTTP {resp.status_code}")
+            _fail(f"HTTP {resp.status_code}", _describe(resp))
             wait = max(wait, _retry_after(resp))
             problem = f"HTTP {resp.status_code}"
 
         except requests.exceptions.Timeout:
-            _fail("timeout")
+            _fail("timeout", f"no response within {REQUEST_TIMEOUT}s")
             problem = f"Timed out after {REQUEST_TIMEOUT}s"
 
         except requests.RequestException as exc:
-            _fail(f"network error: {type(exc).__name__}")
+            _fail(f"network error: {type(exc).__name__}", str(exc)[:200])
             problem = f"Network error: {exc}"
 
         if last:
@@ -477,14 +545,20 @@ def step2_collect_ids(
           + (f" + {meta_out}" if meta_out else ""), flush=True)
     print(f"{'─'*60}\n", flush=True)
 
+    streak = 0
     for i, url in enumerate(page_urls, start=1):
         print(f"  [{i:>{len(str(total))}}/{total}] {url}", flush=True)
-        soup = fetch(url, session)
+        soup = fetch(url, session, delay=PAGE_DELAY)
 
         if soup is None:
-            failed.append([url, _last_error])
+            failed.append([url, _last_error, _last_detail])
             print(f"    fetch failed — logged for retry.", flush=True)
+            streak = streak + 1 if _is_temporary(_last_error) else 0
+            if _stop_early(streak):
+                failed += [[u, "stopped early", ""] for u in page_urls[i:]]
+                break
             continue
+        streak = 0
 
         page_ids = _ids_from_soup(soup)
         all_ids.extend(page_ids)
@@ -512,10 +586,11 @@ def step2_collect_ids(
         print(f"  ✓ {len(in_csv)} metadata rows written → {meta_out}", flush=True)
 
     err_path = _pages_errors_path(ids_out)
-    _write_errors(err_path, ["url", "reason"], failed)
+    _write_errors(err_path, ["url", "reason", "detail"], failed)
     if failed:
         print(f"  {len(failed)} page(s) failed → {err_path} "
-              f"(use the retry step to try them again)", flush=True)
+              f"(retry them later)", flush=True)
+        print(f"  Failures by likely source — {_failure_summary(failed)}", flush=True)
     return unique
 
 
@@ -673,7 +748,7 @@ def step3_collect_metadata(
                      newline="", encoding="utf-8")
     err_w     = csv.writer(ferr)
     if not resume:
-        err_w.writerow(["work_id", "reason"])
+        err_w.writerow(["work_id", "reason", "detail"])
 
     todo  = [wid for wid in work_ids if wid not in done]
     total = len(todo)
@@ -684,19 +759,26 @@ def step3_collect_metadata(
     print(f"{'─'*60}\n", flush=True)
 
     written: list[dict] = []
+    streak = 0
     try:
         for i, wid in enumerate(todo, start=1):
             print(f"  [{i:>{w}}/{total}] {wid} … ", end="", flush=True)
             row = _scrape_one(wid, session)
             if row:
+                streak = 0
                 writer.writerow(row)
                 fout.flush()
                 written.append(row)
                 print(f"✓  {row['title'][:55]}", flush=True)
             else:
-                err_w.writerow([wid, _last_error])
+                err_w.writerow([wid, _last_error, _last_detail])
                 ferr.flush()
                 print(f"✗  ({_last_error}, logged)", flush=True)
+                streak = streak + 1 if _is_temporary(_last_error) else 0
+                if _stop_early(streak):
+                    err_w.writerows([[x, "stopped early", ""] for x in todo[i:]])
+                    ferr.flush()
+                    break
     finally:
         fout.close()
         ferr.close()
@@ -722,24 +804,25 @@ def _retry_works_once(out: str, session: requests.Session) -> int:
         with open(out, newline="", encoding="utf-8") as f:
             done = {r.get("work_id", "").strip() for r in csv.DictReader(f)}
 
-    latest: dict[str, str] = {}            # work_id → latest reason
+    latest: dict[str, list[str]] = {}      # work_id → latest log row
     for row in _read_errors(err_path):
         wid = row[0].strip()
         if wid not in done:
-            latest[wid] = row[1] if len(row) > 1 else ""
-    todo = [w for w, r in latest.items() if _is_temporary(r)]
-    permanent = [[w, r] for w, r in latest.items() if not _is_temporary(r)]
+            latest[wid] = [wid] + (row[1:] if len(row) > 1 else [""])
+    todo = [w for w, r in latest.items() if _is_temporary(r[1])]
+    permanent = [r for r in latest.values() if not _is_temporary(r[1])]
 
     if not todo:
         print(f"  Works: nothing to retry in {err_path}"
               f" ({len(permanent)} permanent failure(s) kept).", flush=True)
-        _write_errors(err_path, ["work_id", "reason"], permanent)
+        _write_errors(err_path, ["work_id", "reason", "detail"], permanent)
         return 0
 
     print(f"  Works: retrying {len(todo)} failed work(s) …", flush=True)
     new_file = not os.path.exists(out) or os.path.getsize(out) == 0
     still: list[list[str]] = []
     recovered = 0
+    streak = 0
     w = len(str(len(todo)))
     with open(out, "a", newline="", encoding="utf-8") as fout:
         writer = csv.DictWriter(fout, fieldnames=METADATA_COLUMNS,
@@ -750,18 +833,25 @@ def _retry_works_once(out: str, session: requests.Session) -> int:
             print(f"  [{i:>{w}}/{len(todo)}] {wid} … ", end="", flush=True)
             row = _scrape_one(wid, session)
             if row:
+                streak = 0
                 writer.writerow(row)
                 fout.flush()
                 recovered += 1
                 print(f"✓  {row['title'][:55]}", flush=True)
             else:
-                still.append([wid, _last_error])
+                still.append([wid, _last_error, _last_detail])
                 print(f"✗  ({_last_error})", flush=True)
+                streak = streak + 1 if _is_temporary(_last_error) else 0
+                if _stop_early(streak):
+                    still += [latest[x] for x in todo[i:]]
+                    break
 
-    _write_errors(err_path, ["work_id", "reason"], permanent + still)
-    left = sum(_is_temporary(r) for _, r in still)
+    _write_errors(err_path, ["work_id", "reason", "detail"], permanent + still)
+    left = sum(_is_temporary(r[1]) for r in still)
     print(f"  Works: {recovered} recovered, {left} still failing, "
           f"{len(permanent) + len(still) - left} permanent.", flush=True)
+    if still:
+        print(f"  Failures by likely source — {_failure_summary(still)}", flush=True)
     return left
 
 
@@ -788,12 +878,19 @@ def _retry_pages_once(
     seen = set(known)
     new_ids: list[str] = []
     still: list[list[str]] = []
-    for url in todo:
+    by_url = {r[0]: r for r in rows}
+    streak = 0
+    for i, url in enumerate(todo, start=1):
         print(f"  {url}", flush=True)
-        soup = fetch(url, session)
+        soup = fetch(url, session, delay=PAGE_DELAY)
         if soup is None:
-            still.append([url, _last_error])
+            still.append([url, _last_error, _last_detail])
+            streak = streak + 1 if _is_temporary(_last_error) else 0
+            if _stop_early(streak):
+                still += [by_url[u] for u in todo[i:]]
+                break
             continue
+        streak = 0
         page_new = [w for w in _ids_from_soup(soup) if w not in seen]
         seen.update(page_new)
         new_ids.extend(page_new)
@@ -804,11 +901,13 @@ def _retry_pages_once(
     if new_ids:
         Path(ids_out).write_text("\n".join(known + new_ids) + "\n",
                                  encoding="utf-8")
-    _write_errors(err_path, ["url", "reason"], permanent + still)
-    left = sum(_is_temporary(r) for _, r in still)
+    _write_errors(err_path, ["url", "reason", "detail"], permanent + still)
+    left = sum(_is_temporary(r[1]) for r in still)
     print(f"  Pages: {len(todo) - len(still)} recovered "
           f"({len(new_ids)} new work IDs added to {ids_out}), "
           f"{left} still failing.", flush=True)
+    if still:
+        print(f"  Failures by likely source — {_failure_summary(still)}", flush=True)
     return new_ids, left
 
 
@@ -899,13 +998,20 @@ def _args() -> argparse.Namespace:
                    help="--retry: number of passes over the failures (default: 1)")
     p.add_argument("--pause", type=float, default=0.0, metavar="MIN",
                    help="--retry: minutes to wait between passes (default: 0)")
+    p.add_argument("--page-delay", type=float, default=PAGE_DELAY, metavar="SEC",
+                   help=f"Seconds before each listing page (default: {PAGE_DELAY:g})")
+    p.add_argument("--stop-after", type=int, default=STOP_AFTER_FAILURES, metavar="N",
+                   help="Stop a run after N failures in a row and leave the rest "
+                        f"for --retry; 0 = never (default: {STOP_AFTER_FAILURES})")
     p.add_argument("--header", default="", metavar="AGENT",
                    help='User-Agent suffix e.g. "MyProject/1.0; me@email.com"')
     return p.parse_args()
 
 
 def main() -> None:
+    global PAGE_DELAY, STOP_AFTER_FAILURES
     args    = _args()
+    PAGE_DELAY, STOP_AFTER_FAILURES = args.page_delay, max(0, args.stop_after)
     session = make_session(args.header)
 
     # ── Retry failures ───────────────────────────────────────────────────────
